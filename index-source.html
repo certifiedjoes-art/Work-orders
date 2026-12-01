@@ -21156,6 +21156,29 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMechanic, !!openEntry, !!openProductionShift, shiftCheck.done]);
 
+  // Android app only: while a shift is open, run Android's "foreground service" (a small
+  // ongoing notification) so the phone keeps the app alive with the screen locked and the
+  // unsent-changes queue keeps trying to send whenever signal comes back. It stops as soon
+  // as the shift is closed. Does nothing in a browser or on iPhone.
+  useEffect(() => {
+    const cap = window.Capacitor;
+    if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) return undefined;
+    if (window.__viewAs || !currentMechanic || !(openEntry || openProductionShift)) return undefined;
+    let plugin = null;
+    try { plugin = cap.registerPlugin('BackgroundGeolocation'); } catch (e) { return undefined; }
+    let watcherId = null;
+    let cancelled = false;
+    plugin.addWatcher(
+      { backgroundTitle: 'Harder Work Orders', backgroundMessage: 'Your shift is open. Keeping it saved.', requestPermissions: true, stale: false, distanceFilter: 100 },
+      () => {}
+    ).then((id) => { if (cancelled) plugin.removeWatcher({ id }).catch(() => {}); else watcherId = id; }).catch(() => {});
+    return () => {
+      cancelled = true;
+      if (watcherId) plugin.removeWatcher({ id: watcherId }).catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMechanic, !!openEntry, !!openProductionShift]);
+
   // Prompt to clock in once per login, if they haven't already for today.
   // Mechanics only — production employees already get a clear "Not clocked
   // in" prompt right on their own Shift screen, no need to duplicate it here.
