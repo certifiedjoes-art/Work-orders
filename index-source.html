@@ -15327,6 +15327,12 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
   }
 
   const handleSave = () => {
+            if (!isAdmin) {
+              const todayIso = (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+              const oldest = (() => { const d = new Date(); d.setDate(d.getDate() - 7); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+              if (clockInDate > todayIso) { setSaveError("That start date hasn't happened yet."); return; }
+              if (clockInDate < oldest) { setSaveError('That date is more than 7 days ago. Ask admin to change it.'); return; }
+            }
             const startIso = combineDateTime(clockInDate, clockInTime);
             const r = resolveShiftEnd(startIso, combineDateTime(clockOutDate, clockOutTime));
             if (r.error) { setSaveError(r.error); return; }
@@ -15376,23 +15382,19 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
           next to the time input made it unreadably cramped. Non-admins
           (no date field, just a time) keep the original side-by-side
           layout since there's nothing to squeeze there. */}
-      <div className={isAdmin ? 'space-y-3 mb-3' : 'grid grid-cols-2 gap-3 mb-3'}>
+      <div className="space-y-3 mb-3">
         <label className="block">
           <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Clock in</span>
-          <div className={isAdmin ? 'grid grid-cols-2 gap-2' : 'flex gap-1'}>
-            {isAdmin && (
-              <input type="date" value={clockInDate} onChange={(e) => setClockInDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
-            )}
-            <input type="time" value={clockInTime} onChange={(e) => setClockInTime(e.target.value)} className={isAdmin ? 'rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' : 'w-full rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2'} style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+          <div className="grid grid-cols-2 gap-2">
+                          <input type="date" value={clockInDate} onChange={(e) => setClockInDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+            <input type="time" value={clockInTime} onChange={(e) => setClockInTime(e.target.value)} className='rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
           </div>
         </label>
         <label className="block">
           <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Clock out</span>
-          <div className={isAdmin ? 'grid grid-cols-2 gap-2' : 'flex gap-1'}>
-            {isAdmin && (
-              <input type="date" value={clockOutDate} onChange={(e) => setClockOutDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
-            )}
-            <input type="time" value={clockOutTime} onChange={(e) => setClockOutTime(e.target.value)} className={isAdmin ? 'rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' : 'w-full rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2'} style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+          <div className="grid grid-cols-2 gap-2">
+                          <input type="date" value={clockOutDate} onChange={(e) => setClockOutDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+            <input type="time" value={clockOutTime} onChange={(e) => setClockOutTime(e.target.value)} className='rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
           </div>
         </label>
       </div>
@@ -30895,23 +30897,19 @@ function TimesheetEntryCardInner({ entry, locked, canEdit, isEditing, onEdit, on
             truncating, and halving it again to fit next to the time input
             made it unreadably cramped. Non-admins (no date field, just a
             time) keep the compact side-by-side layout. */}
-        <div className={isAdmin ? 'space-y-3 mb-3' : 'grid grid-cols-2 gap-3 mb-3'}>
+        <div className="space-y-3 mb-3">
           <label className="block">
             <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Clock in</span>
-            <div className={isAdmin ? 'grid grid-cols-2 gap-2' : 'flex gap-1'}>
-              {isAdmin && (
-                <input type="date" value={clockInDate} onChange={(e) => setClockInDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
-              )}
-              <input type="time" value={clockInTime} onChange={(e) => setClockInTime(e.target.value)} className={isAdmin ? 'rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' : 'w-full rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2'} style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+            <div className="grid grid-cols-2 gap-2">
+                              <input type="date" value={clockInDate} onChange={(e) => setClockInDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+              <input type="time" value={clockInTime} onChange={(e) => setClockInTime(e.target.value)} className='rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
             </div>
           </label>
           <label className="block">
             <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Clock out</span>
-            <div className={isAdmin ? 'grid grid-cols-2 gap-2' : 'flex gap-1'}>
-              {isAdmin && (
-                <input type="date" value={clockOutDate} onChange={(e) => setClockOutDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
-              )}
-              <input type="time" value={clockOutTime} onChange={(e) => setClockOutTime(e.target.value)} className={isAdmin ? 'rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' : 'w-full rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2'} style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+            <div className="grid grid-cols-2 gap-2">
+                              <input type="date" value={clockOutDate} onChange={(e) => setClockOutDate(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+              <input type="time" value={clockOutTime} onChange={(e) => setClockOutTime(e.target.value)} className='rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
             </div>
           </label>
           <div className="grid grid-cols-2 gap-3">
@@ -30939,6 +30937,12 @@ function TimesheetEntryCardInner({ entry, locked, canEdit, isEditing, onEdit, on
             {saveError && <p className="text-sm w-full" style={{ color: '#E07A5F' }}>{saveError}</p>}
             <Btn
               onClick={() => {
+                if (!isAdmin) {
+                  const todayIso = (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+                  const oldest = (() => { const d = new Date(); d.setDate(d.getDate() - 7); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+                  if (clockInDate > todayIso) { setSaveError("That start date hasn't happened yet."); return; }
+                  if (clockInDate < oldest) { setSaveError('That date is more than 7 days ago. Ask admin to change it.'); return; }
+                }
                 const inIso = combineDateTime(clockInDate, clockInTime);
                 const r = resolveShiftEnd(inIso, combineDateTime(clockOutDate, clockOutTime));
                 if (r.error) { setSaveError(r.error); return; }
@@ -31294,6 +31298,27 @@ function PdtTranslationsScreen({ customPdtStrings, customPdtJokes, onSaveStrings
   );
 }
 
+// Block number picker: choose one from the list, or type any block number by hand.
+function BlockPicker({ value, onChange, blocks, noneLabel, className, style }) {
+  const list = blocks || [];
+  const [typing, setTyping] = useState(!!value && !list.includes(value));
+  if (typing) {
+    return (
+      <div className="flex gap-2">
+        <input type="text" inputMode="text" autoFocus value={value} onChange={(e) => onChange(e.target.value)} placeholder="Type the block number" className={className} style={style} />
+        <button type="button" onClick={() => { setTyping(false); onChange(''); }} className="text-xs underline whitespace-nowrap" style={{ color: COLORS.accent }}>Pick from list</button>
+      </div>
+    );
+  }
+  return (
+    <select value={value} onChange={(e) => { if (e.target.value === '__type__') { setTyping(true); onChange(''); } else onChange(e.target.value); }} className={className} style={style}>
+      <option value="">{noneLabel}</option>
+      {list.map((b) => <option key={b} value={b}>{b}</option>)}
+      <option value="__type__">✏️ Type a different block number…</option>
+    </select>
+  );
+}
+
 function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, groupedEmployeeOptions, jobTypeFor, assignedUnitFor, unitTypesMap, unitOptions, blocks, defaultMechanic, t }) {
   const tr = t || ((k) => translations.en[k] || k);
   const initialPerson = defaultMechanic || (mechanics && mechanics[0]) || (groupedEmployeeOptions && groupedEmployeeOptions[0] && groupedEmployeeOptions[0].names[0]) || '';
@@ -31476,10 +31501,7 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, g
             {activeType !== 'fuel' && activeType !== 'winch' && (
               <label className="block col-span-2">
                 <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Block number</span>
-                <select value={block} onChange={(e) => setBlock(e.target.value)} className={fieldClass} style={fieldStyle}>
-                  <option value="">— None —</option>
-                  {(blocks || []).map((b) => <option key={b} value={b}>{b}</option>)}
-                </select>
+                <BlockPicker value={block} onChange={setBlock} blocks={blocks} noneLabel="— None —" className={fieldClass} style={fieldStyle} />
               </label>
             )}
             {activeType === 'buncher' && (
@@ -31523,10 +31545,7 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, g
                     <div className="grid grid-cols-2 gap-2">
                       <label className="block">
                         <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Block</span>
-                        <select value={mb.block} onChange={(e) => setMore(i, { block: e.target.value })} className={fieldClass} style={fieldStyle}>
-                          <option value="">— Pick —</option>
-                          {(blocks || []).map((b) => <option key={b} value={b}>{b}</option>)}
-                        </select>
+                        <BlockPicker value={mb.block} onChange={(v) => setMore(i, { block: v })} blocks={blocks} noneLabel="— Pick —" className={fieldClass} style={fieldStyle} />
                       </label>
                       <label className="block">
                         <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Moved here at</span>
