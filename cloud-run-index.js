@@ -228,6 +228,30 @@ function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTyp
   Object.keys(cookTotals).sort().filter((n) => cookTotals[n] > 0).forEach((n) => {
     rows.push([n, 'Cook days (day rate) total:', '', '', '', '', '', '', String(cookTotals[n]), '', '', '', '', '']);
   });
+  // One production total per person for the whole period, by tree type.
+  const prodTotals = {};
+  filteredShifts.forEach((s) => {
+    const type = machineType(s.machine, unitTypesMap);
+    if (type !== 'buncher' && type !== 'skidder' && type !== 'processor' && type !== 'loader') return;
+    const name = s.employee || '';
+    if (!prodTotals[name]) prodTotals[name] = { hours: 0, trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, types: {} };
+    const t = prodTotals[name];
+    t.types[type] = true;
+    t.hours += shiftPaidHours(s);
+    t.trees += parseFloat(s.trees) || 0;
+    t.spruce += parseFloat(s.spruce) || 0;
+    t.aspen += parseFloat(s.aspen) || 0;
+    t.loads += parseFloat(s.loadCount) || 0;
+    t.piles += parseFloat(s.topPileCount) || 0;
+  });
+  Object.keys(prodTotals).sort().forEach((n) => {
+    const t = prodTotals[n];
+    const parts = [];
+    if (t.types.buncher) parts.push(`${t.trees} trees`);
+    if (t.types.skidder || t.types.processor) parts.push(`${t.spruce} spruce`, `${t.aspen} aspen`);
+    if (t.types.loader) parts.push(`${t.loads} loads`, `${t.piles} top piles`);
+    rows.push([n, 'Production total:', '', '', '', '', '', '', '', '', '', '', t.hours.toFixed(2), parts.join(', ')]);
+  });
   return toCsvRows(rows);
 }
 
@@ -314,19 +338,11 @@ function machineType(name, unitTypesMap) {
 // the app itself.
 function productionSummary(s, unitTypesMap) {
   const type = machineType(s.machine, unitTypesMap);
-  if (type === 'buncher') return s.trees ? `${s.trees} trees` : '—';
-  if (type === 'skidder' || type === 'processor') {
-    const parts = [];
-    if (s.spruce) parts.push(`${s.spruce} spruce`);
-    if (s.aspen) parts.push(`${s.aspen} aspen`);
-    return parts.length ? parts.join(', ') : '—';
-  }
-  if (type === 'loader') {
-    const parts = [];
-    if (s.loadCount) parts.push(`${s.loadCount} loads`);
-    if (s.topPileCount) parts.push(`${s.topPileCount} top piles`);
-    return parts.length ? parts.join(', ') : '—';
-  }
+  // A 0 (never blank) when a number wasn't entered, so a missing count is
+  // visible as a zero instead of looking like the figure was dropped.
+  if (type === 'buncher') return `${s.trees || 0} trees`;
+  if (type === 'skidder' || type === 'processor') return `${s.spruce || 0} spruce, ${s.aspen || 0} aspen`;
+  if (type === 'loader') return `${s.loadCount || 0} loads, ${s.topPileCount || 0} top piles`;
   if (type === 'fuel') {
     const total = Object.values(s.fuelLog || {}).flat().reduce((sum, v) => sum + (parseFloat(v) || 0), 0);
     return total > 0 ? `${total} L delivered` : '—';
@@ -427,6 +443,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     const rows = [['Date', 'Block', 'Machine', 'Clock In', 'Clock Out', 'Break Start', 'Break End', 'Worked Through Break', 'Paid Hours', 'Jobs', 'Trees', 'Spruce', 'Aspen', 'Loads', 'Top Piles', 'Fuel Delivered (L)']];
     let total = 0;
     let cookDayTotal = 0;
+    const prod = { trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, buncher: false, sp: false, loader: false };
 
     for (const dateStr of dateList) {
       const dayEntries = entriesByDate[dateStr] || [];
@@ -481,17 +498,26 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
           '', '', '',
           hrs.toFixed(2),
           '',
-          type === 'buncher' && s.trees ? s.trees : '',
-          (type === 'skidder' || type === 'processor') && s.spruce ? s.spruce : '',
-          (type === 'skidder' || type === 'processor') && s.aspen ? s.aspen : '',
-          type === 'loader' && s.loadCount ? s.loadCount : '',
-          type === 'loader' && s.topPileCount ? s.topPileCount : '',
+          type === 'buncher' ? (parseFloat(s.trees) || 0) : '',
+          (type === 'skidder' || type === 'processor') ? (parseFloat(s.spruce) || 0) : '',
+          (type === 'skidder' || type === 'processor') ? (parseFloat(s.aspen) || 0) : '',
+          type === 'loader' ? (parseFloat(s.loadCount) || 0) : '',
+          type === 'loader' ? (parseFloat(s.topPileCount) || 0) : '',
           fuelTotal > 0 ? fuelTotal : '',
         ]);
+        if (type === 'buncher') { prod.buncher = true; prod.trees += parseFloat(s.trees) || 0; }
+        if (type === 'skidder' || type === 'processor') { prod.sp = true; prod.spruce += parseFloat(s.spruce) || 0; prod.aspen += parseFloat(s.aspen) || 0; }
+        if (type === 'loader') { prod.loader = true; prod.loads += parseFloat(s.loadCount) || 0; prod.piles += parseFloat(s.topPileCount) || 0; }
         dateShown = true;
       });
     }
     rows.push(['', '', '', '', '', '', '', totalLabel, total.toFixed(2), '', '', '', '', '', '', '']);
+    if (prod.buncher || prod.sp || prod.loader) {
+      // This person's own production totals for the whole month, under each column.
+      rows.push(['', '', '', '', '', '', '', 'Production totals:', '', '',
+        prod.buncher ? prod.trees : '', prod.sp ? prod.spruce : '', prod.sp ? prod.aspen : '',
+        prod.loader ? prod.loads : '', prod.loader ? prod.piles : '', '']);
+    }
     const cookTotalRow = cookDayTotal > 0 ? ['', '', '', '', '', '', '', 'Cook days (day rate):', '', '', '', '', '', '', '', ''] : null;
     if (cookTotalRow) cookTotalRow.dayText = String(cookDayTotal);
     if (cookTotalRow) rows.push(cookTotalRow);

@@ -21737,10 +21737,23 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         });
       }
       let lastEmployee = null;
+      // Running totals for the employee being listed — written as a Total row under their last day.
+      let tot = null;
+      const flushTotal = () => {
+        if (!tot) return;
+        const prodParts = [];
+        if (tot.types.has('buncher')) prodParts.push(`${tot.trees} trees`);
+        if (tot.types.has('skidder') || tot.types.has('processor')) { prodParts.push(`${tot.spruce} spruce`); prodParts.push(`${tot.aspen} aspen`); }
+        if (tot.types.has('loader')) { prodParts.push(`${tot.loadCount} loads`); prodParts.push(`${tot.topPileCount} top piles`); }
+        rows.push([`${tot.employee} TOTAL`, '', '', '', '', '', fmtHoursDecimal(tot.hours), tot.extra > 0 ? fmtHoursDecimal(tot.extra) : '', prodParts.join(', '), tot.downCount || '', tot.downHours > 0 ? fmtHoursDecimal(tot.downHours) : '', '']);
+        tot = null;
+      };
       prodList.forEach((s) => {
         if (s.employee !== lastEmployee) {
+          flushTotal();
           if (lastEmployee !== null) rows.push([]);
           rows.push([`── ${s.employee} ──`]);
+          tot = { employee: s.employee, hours: 0, extra: 0, trees: 0, spruce: 0, aspen: 0, loadCount: 0, topPileCount: 0, downCount: 0, downHours: 0, types: new Set() };
         }
         lastEmployee = s.employee;
         if (s._blankDay) { rows.push([s.employee, s._blankDay, '', '', '', '', '', '', '', '', '', '']); return; }
@@ -21752,6 +21765,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         const downtimeDetail = downtimeLog
           .map((d) => `${fmtTime(d.start || d.time)} to ${d.end ? fmtTime(d.end) : 'ongoing'}: ${d.reason || d.note || ''}`)
           .join(' | ');
+        const mType = machineType(s.machine, unitTypes);
+        if (tot) {
+          tot.hours += hours; tot.extra += extraHours; tot.downCount += downtimeLog.length; tot.downHours += downtimeHours;
+          tot.trees += Number(s.trees) || 0; tot.spruce += Number(s.spruce) || 0; tot.aspen += Number(s.aspen) || 0;
+          tot.loadCount += Number(s.loadCount) || 0; tot.topPileCount += Number(s.topPileCount) || 0;
+          if (mType) tot.types.add(mType);
+        }
+        // A day with no counts shows 0, not blank.
+        const prodText = mType === 'buncher' ? `${s.trees || 0} trees`
+          : (mType === 'skidder' || mType === 'processor') ? `${s.spruce || 0} spruce, ${s.aspen || 0} aspen`
+          : mType === 'loader' ? `${s.loadCount || 0} loads, ${s.topPileCount || 0} top piles`
+          : (productionSummary(s, unitTypes) === '—' ? '' : productionSummary(s, unitTypes));
         rows.push([
           s.employee,
           localDateFromIso(s.start || s.end),
@@ -21761,12 +21786,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           fmtTime(s.end),
           fmtHoursDecimal(hours),
           extraHours > 0 ? fmtHoursDecimal(extraHours) : '',
-          (productionSummary(s, unitTypes) === '—' ? '' : productionSummary(s, unitTypes)),
+          prodText,
           downtimeLog.length || '',
           downtimeHours > 0 ? fmtHoursDecimal(downtimeHours) : '',
           downtimeDetail,
         ]);
       });
+      flushTotal();
     }
 
     // The leading \uFEFF (byte-order mark) tells Excel the file is UTF-8, so
@@ -25178,14 +25204,15 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         }
                         const p = productionWeekByPerson[name] || {};
                         const metricParts = [];
-                        if (group.label === 'Buncher' && p.trees) metricParts.push(`${p.trees} trees`);
+                        // Always show the numbers, with a 0 when there are none.
+                        if (group.label === 'Buncher') metricParts.push(`${p.trees || 0} trees`);
                         if ((group.label === 'Skidder' || group.label === 'Processor')) {
-                          if (p.spruce) metricParts.push(`${p.spruce} spruce`);
-                          if (p.aspen) metricParts.push(`${p.aspen} aspen`);
+                          metricParts.push(`${p.spruce || 0} spruce`);
+                          metricParts.push(`${p.aspen || 0} aspen`);
                         }
                         if (group.label === 'Log Loader') {
-                          if (p.loadCount) metricParts.push(`${p.loadCount} loads`);
-                          if (p.topPileCount) metricParts.push(`${p.topPileCount} top piles`);
+                          metricParts.push(`${p.loadCount || 0} loads`);
+                          metricParts.push(`${p.topPileCount || 0} top piles`);
                         }
                         return (
                           <div key={name} className="py-1">
