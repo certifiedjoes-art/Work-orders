@@ -25295,6 +25295,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 await addManualProductionShift(employeeName, date, startLocal, endLocal, machine, block, numbers, downtimes, extraTasks, segments);
                 setShowAddMissedDayAdmin(false);
               }}
+              onSubmitDay={async (employeeName, date, dayTypeKey, notes) => {
+                const fields = { date, dayType: dayTypeKey, notes, clockIn: cookNoonIso(date), clockOut: cookNoonIso(date) };
+                const existing = timesheets.find((x) => x.mechanic === employeeName && x.date === date && x.dayType);
+                if (existing) await patchOneTimesheetEntry(existing.id, fields);
+                else await saveOneTimesheetEntry({ id: uid(), mechanic: employeeName, lunchStart: null, lunchEnd: null, skippedLunch: true, jobs: [], jobType: 'cook', ...fields });
+                setShowAddMissedDayAdmin(false);
+              }}
               onCancel={() => setShowAddMissedDayAdmin(false)}
             />
           ) : (
@@ -31319,7 +31326,7 @@ function BlockPicker({ value, onChange, blocks, noneLabel, className, style }) {
   );
 }
 
-function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, groupedEmployeeOptions, jobTypeFor, assignedUnitFor, unitTypesMap, unitOptions, blocks, defaultMechanic, t }) {
+function AddMissedDayForm({ onSubmit, onSubmitProduction, onSubmitDay, onCancel, mechanics, groupedEmployeeOptions, jobTypeFor, assignedUnitFor, unitTypesMap, unitOptions, blocks, defaultMechanic, t }) {
   const tr = t || ((k) => translations.en[k] || k);
   const initialPerson = defaultMechanic || (mechanics && mechanics[0]) || (groupedEmployeeOptions && groupedEmployeeOptions[0] && groupedEmployeeOptions[0].names[0]) || '';
   const [mechanic, setMechanic] = useState(initialPerson);
@@ -31349,9 +31356,12 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, g
   const setDown = (i, patch) => setDowntimes((prev) => prev.map((d, k) => (k === i ? { ...d, ...patch } : d)));
   // '' = their usual machine (production) / nothing (everyone else).
   const [machineChoice, setMachineChoice] = useState('');
+  const [dayType, setDayType] = useState('');
+  const [dayNotes, setDayNotes] = useState('');
 
   const combine = (d, time) => (time ? `${d}T${time}` : null);
   const isProductionMode = !!groupedEmployeeOptions && jobTypeFor && jobTypeFor(mechanic) === 'production';
+  const isDayMode = !!onSubmitDay && !!jobTypeFor && jobTypeFor(mechanic) === 'cook';
   const rt = isProductionMode ? resolveMissedDayTimes(date, startTime, endTime, '', '') : resolveMissedDayTimes(date, clockInTime, clockOutTime, lunchStartTime, lunchEndTime);
   const summaryText = (() => {
     if (!date || !rt.start || !rt.end) return '';
@@ -31378,6 +31388,13 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, g
   );
 
   const handleSave = () => {
+    if (isDayMode) {
+      if (!date) { setError('Pick the date.'); return; }
+      if (!dayType) { setError('Tap Half day, 3/4 day or Full day.'); return; }
+      if (date > localDateStr()) { setError("That day hasn't happened yet."); return; }
+      onSubmitDay(mechanic, date, dayType, dayNotes.trim(), setError);
+      return;
+    }
     if (isProductionMode) {
       if (!date || !startTime) {
         setError('Pick a date and at least a start time.');
@@ -31452,6 +31469,43 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onCancel, mechanics, g
 
   const fieldStyle = { background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
   const fieldClass = 'w-full rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2';
+
+  if (isDayMode) {
+    return (
+      <div className="rounded-lg p-5 mb-6" style={{ background: COLORS.surface, border: `2px dashed ${COLORS.accent}` }}>
+        <h3 className="font-display text-sm font-bold uppercase tracking-wide mb-3">+ Add a missed day</h3>
+        <label className="block mb-3">
+          <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Employee</span>
+          <select value={mechanic} onChange={(e) => { setMechanic(e.target.value); setMachineChoice(''); }} className={fieldClass} style={fieldStyle}>
+            {groupedEmployeeOptions.map((group) => (
+              <optgroup key={group.label} label={group.label}>
+                {group.names.map((m) => <option key={m} value={m}>{m}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+        <label className="block mb-3">
+          <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Date</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={fieldClass} style={fieldStyle} />
+        </label>
+        <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Day rate</span>
+        <div className="grid grid-cols-3 gap-2 mb-3">
+          {COOK_DAY_TYPES.map((d) => (
+            <button key={d.key} type="button" onClick={() => setDayType(d.key)} className="rounded-lg py-3 text-sm font-semibold" style={{ background: dayType === d.key ? COLORS.accent : COLORS.surfaceRaised, color: dayType === d.key ? '#1B1F19' : COLORS.ink, border: `1px solid ${COLORS.line}` }}>{d.label}</button>
+          ))}
+        </div>
+        <label className="block mb-3">
+          <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>What did they do? (optional)</span>
+          <textarea rows={2} value={dayNotes} onChange={(e) => setDayNotes(e.target.value)} className={fieldClass} style={fieldStyle} />
+        </label>
+        {error && <p className="text-sm mb-3" style={{ color: "#E07A5F" }}>{error}</p>}
+        <div className="flex gap-2">
+          <Btn onClick={handleSave}>Save day</Btn>
+          <Btn variant="ghost" onClick={onCancel}>Cancel</Btn>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="rounded-lg p-5 mb-6" style={{ background: COLORS.surface, border: `2px dashed ${COLORS.accent}` }}>
