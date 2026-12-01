@@ -18376,7 +18376,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // means operator ('production'), the special value '__cook__' means cook
   // (no machine, simple clock in/out, paid by the day), anything else is a
   // mechanic.
-  const jobTypeForUnit = (unit, utMap) => (unit === '__cook__' ? 'cook' : (MACHINE_TYPE_LABELS[machineType(unit, utMap)] ? 'production' : 'mechanic'));
+  const jobTypeForUnit = (unit, utMap) => ((unit === '__cook__' || unit === '__day__') ? 'cook' : (MACHINE_TYPE_LABELS[machineType(unit, utMap)] ? 'production' : 'mechanic'));
   const jobTypeFor = (name) => jobTypeForUnit(assignedUnitFor(name), unitTypes);
   const usesShiftScreen = (jobType) => jobType === 'production' || jobType === 'cook';
   // Alternate-job helpers — for the few people who regularly switch between
@@ -18406,7 +18406,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const altOptionsFor = (name) => {
     const primaryUnit = assignedUnitFor(name);
     const primaryValue = primaryUnit || '__mechanic__';
-    const primaryLabel = primaryUnit ? `🚜 ${primaryUnit}` : '🔧 Mechanic';
+    const primaryLabel = primaryUnit === '__cook__' ? '🍳 Cook' : primaryUnit === '__day__' ? '👷 Day rate' : primaryUnit ? `🚜 ${primaryUnit}` : '🔧 Mechanic';
     const alternates = altListFor(name);
     const altOpts = alternates
       .filter((v) => v !== primaryValue) // don't double-list their primary if it was also checked as an alternate
@@ -24765,8 +24765,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2"
                 style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
               >
-                <option value="">— No unit (mechanic, no truck) —</option>
-                <option value="__cook__">🍳 Cook (no machine)</option>
+                <option value="">— No unit · hourly (mechanic / foreman) —</option>
+                <option value="__day__">👷 Day rate (foreman, no machine)</option>
+                <option value="__cook__">🍳 Cook (no machine, day rate)</option>
                 {groupedUnitOptions().map((group) => (
                   <optgroup key={group.label} label={group.label}>
                     {group.units.map((u) => <option key={u} value={u}>{u}</option>)}
@@ -24926,7 +24927,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     ) : (
                       <span className="text-xs uppercase tracking-wide px-2 py-1.5" style={{ color: COLORS.accent }}>{roleFor(m) === 'safety' ? 'Safety Coordinator' : roleFor(m)}</span>
                     )}
-                    <span className="text-xs px-2 py-1.5" style={{ color: COLORS.inkDim }}>{jobTypeFor(m) === 'mechanic' ? '🔧 Mechanic' : jobTypeFor(m) === 'cook' ? '🍳 Cook' : '⏱️ Operator'}</span>
+                    <span className="text-xs px-2 py-1.5" style={{ color: COLORS.inkDim }}>{jobTypeFor(m) === 'mechanic' ? '🔧 Mechanic' : jobTypeFor(m) === 'cook' ? (assignedUnitFor(m) === '__day__' ? '👷 Day rate' : '🍳 Cook') : '⏱️ Operator'}</span>
                   </div>
                 </div>
 
@@ -24937,8 +24938,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     className="text-xs rounded-lg px-2 py-1.5 w-full mb-3 focus:outline-none focus:ring-2"
                     style={{ background: COLORS.surfaceRaised, color: COLORS.inkDim, border: `1px solid ${COLORS.line}` }}
                   >
-                    <option value="">— No unit (mechanic, no truck) —</option>
-                    <option value="__cook__">🍳 Cook (no machine)</option>
+                    <option value="">— No unit · hourly (mechanic / foreman) —</option>
+                    <option value="__day__">👷 Day rate (foreman, no machine)</option>
+                    <option value="__cook__">🍳 Cook (no machine, day rate)</option>
                     {groupedUnitOptions().map((group) => (
                       <optgroup key={group.label} label={group.label}>
                         {group.units.map((u) => <option key={u} value={u}>{u}</option>)}
@@ -24947,7 +24949,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   </select>
                 ) : (
                   <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>
-                    {jobTypeFor(m) === 'cook' ? '🍳 Cook' : assignedUnitFor(m) ? `${jobTypeFor(m) === 'mechanic' ? '🚚' : '🚜'} ${assignedUnitFor(m)}` : 'No unit assigned'}
+                    {jobTypeFor(m) === 'cook' ? (assignedUnitFor(m) === '__day__' ? '👷 Day rate' : '🍳 Cook') : assignedUnitFor(m) ? `${jobTypeFor(m) === 'mechanic' ? '🚚' : '🚜'} ${assignedUnitFor(m)}` : 'No unit assigned'}
                   </p>
                 )}
 
@@ -29386,7 +29388,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       setStuckTracks(null);
       setStuckStatus(`Closed ${done} of ${list.length}.${problems.length ? ' Problems: ' + problems.join('; ') + '. Tap "Check for stuck tracks" to see what is still open.' : ' The recorder skips them from its next run.'}`);
     };
-    const altLabel = (v) => (v === '__mechanic__' ? 'Mechanic' : v === '__cook__' ? 'Cook' : v);
+    const altLabel = (v) => (v === '__mechanic__' ? 'Mechanic' : v === '__cook__' ? 'Cook' : v === '__day__' ? 'Day rate' : v);
     const SCREEN_LABELS = { admin: 'Admin screen', shift: 'Shift screen (clock in / production / driver log)', dashboard: 'Work Order Board' };
     const people = mechanics.slice().sort((a, b) => a.localeCompare(b)).filter((n) => !diagSearch.trim() || n.toLowerCase().includes(diagSearch.trim().toLowerCase()));
     const profileFor = (n) => {
