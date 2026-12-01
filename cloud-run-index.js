@@ -441,6 +441,12 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     Object.values(shiftsByDate).forEach((list) => list.sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0)));
 
     const rows = [['Date', 'Block', 'Machine', 'Clock In', 'Clock Out', 'Break Start', 'Break End', 'Worked Through Break', 'Paid Hours', 'Jobs', 'Trees', 'Spruce', 'Aspen', 'Loads', 'Top Piles', 'Fuel Delivered (L)']];
+    // Production people get a 0 in their production boxes on days they did not work too,
+    // never a blank. Which boxes depends on the machine type(s) they ran this period.
+    const myTypes = new Set((shiftsByMechanic[name] || []).map((s) => machineType(s.machine, unitTypesMap)));
+    const zT = myTypes.has('buncher') ? 0 : '';
+    const zSA = (myTypes.has('skidder') || myTypes.has('processor')) ? 0 : '';
+    const zL = myTypes.has('loader') ? 0 : '';
     let total = 0;
     let cookDayTotal = 0;
     const prod = { trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, buncher: false, sp: false, loader: false };
@@ -450,7 +456,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
       const dayShifts = shiftsByDate[dateStr] || [];
 
       if (dayEntries.length === 0 && dayShifts.length === 0) {
-        rows.push([dateStr, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+        rows.push([dateStr, '', '', '', '', '', '', '', '', '', zT, zSA, zSA, zL, zL, '']);
         continue;
       }
 
