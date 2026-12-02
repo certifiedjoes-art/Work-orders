@@ -18455,9 +18455,17 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       cacheSet('unitAssignments', ua);
       cacheSet('unitTypes', ut);
       const unit = ua[slugForMechanic(name)] || '';
-      return usesShiftScreen(jobTypeForUnit(unit, ut)) ? 'shift' : 'dashboard';
+      const landing = usesShiftScreen(jobTypeForUnit(unit, ut)) ? 'shift' : 'dashboard';
+      // Remember the last real answer on this phone, so a weak-signal login
+      // later can't drop a machine operator onto the work order board.
+      try { localStorage.setItem('landingKind_' + name, landing); } catch (e2) { /* ignore */ }
+      return landing;
     } catch (e) {
-      // Offline — nothing fresher available than what's already loaded.
+      // Offline / timed out — use the last real answer saved on this phone
+      // (operators never default to the board), else whatever is loaded.
+      let remembered = null;
+      try { remembered = localStorage.getItem('landingKind_' + name); } catch (e2) { /* ignore */ }
+      if (remembered === 'shift') return 'shift';
       return usesShiftScreen(jobTypeFor(name)) ? 'shift' : 'dashboard';
     }
   };
