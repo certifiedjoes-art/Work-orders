@@ -13441,6 +13441,41 @@ function CheckboxGroup({ label, options, selected, onChange, otherText, onOtherT
 // almost happened") so people actually report them; the full root-cause
 // investigation apparatus can always be added later from the report's
 // detail view if it turns out to warrant one.
+// Date box that shows "Not set" when empty. Safari on Mac draws an empty
+// <input type="date"> as today's date in a dim colour, which looks like a
+// real completion date. Empty = plain "Not set" button; tap it to get the
+// date picker; ✕ clears a date. Nothing is saved until a real date is picked.
+function DateField({ value, onChange, className, style }) {
+  const [editing, setEditing] = useState(false);
+  if (!value && !editing) {
+    return (
+      <button
+        type="button"
+        onClick={() => setEditing(true)}
+        className={className}
+        style={{ ...style, color: COLORS.inkDim, textAlign: 'left', fontStyle: 'italic', display: 'block' }}
+      >
+        Not set — tap to enter
+      </button>
+    );
+  }
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        type="date"
+        value={value || ''}
+        autoFocus={!value}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={(e) => { if (!e.target.value) setEditing(false); }}
+        className={className}
+        style={style}
+      />
+      {value && (
+        <button type="button" onClick={() => { onChange(''); setEditing(false); }} className="text-xs flex-shrink-0" style={{ color: '#E07A5F' }} aria-label="Clear date">✕</button>
+      )}
+    </div>
+  );
+}
 function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete, courseCerts, assignedCourseKeys, canSignCerts, onSignEmployee, onSignEmployer }) {
   const [empSigDraft, setEmpSigDraft] = useState(null);
   const [emprSigDraft, setEmprSigDraft] = useState(null);
@@ -13496,13 +13531,22 @@ function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete,
       {TRAINING_MATRIX_FIELDS.map((f) => (
         <div key={f.key} className="mb-2">
           <label className="block text-xs font-semibold mb-1" style={{ color: statusColor(f) }}>{f.label}</label>
-          <input
-            type={f.type}
-            value={values[f.key]}
-            onChange={(e) => setValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
-            className="w-full px-3 py-2 rounded-lg text-sm"
-            style={inputStyle}
-          />
+          {f.type === 'date' ? (
+            <DateField
+              value={values[f.key]}
+              onChange={(v) => setValues((prev) => ({ ...prev, [f.key]: v }))}
+              className="w-full px-3 py-2 rounded-lg text-sm"
+              style={inputStyle}
+            />
+          ) : (
+            <input
+              type={f.type}
+              value={values[f.key]}
+              onChange={(e) => setValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
+              className="w-full px-3 py-2 rounded-lg text-sm"
+              style={inputStyle}
+            />
+          )}
         </div>
       ))}
 
@@ -13542,19 +13586,17 @@ function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete,
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="text-xs" style={{ color: COLORS.inkDim }}>Completed
-                    <input
-                      type="date"
+                    <DateField
                       value={courseDates[ck] || ''}
-                      onChange={(e) => setCourseDates((prev) => ({ ...prev, [ck]: e.target.value }))}
+                      onChange={(v) => setCourseDates((prev) => ({ ...prev, [ck]: v }))}
                       className="w-full px-2 py-1.5 rounded-lg text-sm mt-1"
                       style={inputStyle}
                     />
                   </label>
                   <label className="text-xs" style={{ color: TRAINING_STATUS_COLORS[expStatus] || COLORS.inkDim }}>Expires (if it does)
-                    <input
-                      type="date"
+                    <DateField
                       value={courseExpiry[ck] || ''}
-                      onChange={(e) => setCourseExpiry((prev) => ({ ...prev, [ck]: e.target.value }))}
+                      onChange={(v) => setCourseExpiry((prev) => ({ ...prev, [ck]: v }))}
                       className="w-full px-2 py-1.5 rounded-lg text-sm mt-1"
                       style={inputStyle}
                     />
