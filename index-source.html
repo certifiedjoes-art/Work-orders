@@ -16012,10 +16012,14 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const num = m && m[2] ? parseInt(m[2], 10) : 0;
     return { prefix, num };
   };
+  // Units taken off the ledger are stored as "!hide:<unit>" entries in the
+  // same fuelTankExtraUnits list (no new Firebase path needed).
+  const fuelTankHiddenUnits = fuelTankExtraUnits.filter((u) => typeof u === 'string' && u.startsWith('!hide:')).map((u) => u.slice(6));
+  const fuelTankRealExtraUnits = fuelTankExtraUnits.filter((u) => !(typeof u === 'string' && u.startsWith('!hide:')));
   const fuelTankLedgerUnits = [
     ...units.filter((u) => { const t = unitTypes[slugForUnit(u)]; return t === 'truck' || t === 'pickup'; }),
-    ...fuelTankExtraUnits,
-  ].sort((a, b) => {
+    ...fuelTankRealExtraUnits,
+  ].filter((u) => !fuelTankHiddenUnits.includes(u)).sort((a, b) => {
     const ka = fuelTankUnitSortKey(a);
     const kb = fuelTankUnitSortKey(b);
     return ka.prefix.localeCompare(kb.prefix) || ka.num - kb.num || a.localeCompare(b);
@@ -19304,10 +19308,28 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const addFuelTankExtraUnit = async (name) => {
     const trimmed = name.trim();
     if (!trimmed || fuelTankLedgerUnits.includes(trimmed)) return;
-    const next = [...fuelTankExtraUnits, trimmed];
+    const base = fuelTankExtraUnits.filter((u) => u !== '!hide:' + trimmed);
+    const next = units.includes(trimmed) ? base : [...base, trimmed];
     setFuelTankExtraUnits(next);
     cacheSet('fuelTankExtraUnits', next);
     await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
+  const removeFuelTankUnit = async (unit) => {
+    if (!window.confirm(`Take ${unit} off the Fuel Tank Ledger? Its past ledger records stay on file.`)) return;
+    let next = fuelTankExtraUnits.filter((u) => u !== unit);
+    if (units.includes(unit) && !next.includes('!hide:' + unit)) next = [...next, '!hide:' + unit];
+    setFuelTankExtraUnits(next);
+    cacheSet('fuelTankExtraUnits', next);
+    await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
+  const deleteInspectionUnit = async (type, unitName) => {
+    const recs = safetyInspections.filter((r) => r.type === type && r.unit === unitName);
+    if (!window.confirm(`Remove unit ${unitName}? This permanently deletes its ${recs.length} inspection record${recs.length === 1 ? '' : 's'}.`)) return;
+    const ids = new Set(recs.map((r) => r.id));
+    const next = safetyInspections.filter((r) => !ids.has(r.id));
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    for (const r of recs) await queueWrite('safetyInspections', { kind: 'delete', entryId: r.id });
   };
   const saveSubcontractors = async (next) => {
     setFuelTankSubcontractors(next);
@@ -28683,6 +28705,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                                 <p className="font-display text-sm font-bold uppercase tracking-wide" style={{ color: folderFlagged ? '#E07A5F' : COLORS.accent }}>
                                   Unit {unitName} ({records.length})
                                 </p>
+                                {(isAdmin || isSafety) && (
+                                  <button onClick={() => deleteInspectionUnit('vehicle', unitName)} className="text-xs ml-auto" style={{ color: COLORS.inkDim }}>Remove unit</button>
+                                )}
                                 {folderFlagged && (
                                   <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{ background: '#E07A5F', color: '#1B1F19' }}>
                                     ⚠️ Needs attention
@@ -28797,6 +28822,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                                 <p className="font-display text-sm font-bold uppercase tracking-wide" style={{ color: folderFlagged ? '#E07A5F' : COLORS.accent }}>
                                   Unit {unitName} ({records.length})
                                 </p>
+                                {(isAdmin || isSafety) && (
+                                  <button onClick={() => deleteInspectionUnit('equipment', unitName)} className="text-xs ml-auto" style={{ color: COLORS.inkDim }}>Remove unit</button>
+                                )}
                                 {folderFlagged && (
                                   <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{ background: '#E07A5F', color: '#1B1F19' }}>
                                     ⚠️ Needs attention
@@ -28912,17 +28940,21 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                           const record = safetyInspections.find((r) => r.type === 'fuelTank' && r.unit === unit && r.month === fuelTankMonth);
                           const isDueSoon = fuelTankDueSoonUnits.includes(unit);
                           return (
-                            <button
-                              key={unit}
-                              onClick={() => setEditingFuelTankUnit(unit)}
-                              className="w-full flex items-center justify-between gap-3 rounded-lg px-3 py-3 text-left"
-                              style={{ background: COLORS.surfaceRaised }}
-                            >
-                              <span className="text-sm font-semibold">{unit}</span>
-                              <span className="text-xs font-bold" style={{ color: record ? COLORS.accent : isDueSoon ? '#E07A5F' : COLORS.inkDim }}>
-                                {record ? 'Filled' : isDueSoon ? 'Due soon' : 'Not filled'}
-                              </span>
-                            </button>
+                            <div key={unit} className="flex items-stretch gap-2">
+                              <button
+                                onClick={() => setEditingFuelTankUnit(unit)}
+                                className="flex-1 flex items-center justify-between gap-3 rounded-lg px-3 py-3 text-left"
+                                style={{ background: COLORS.surfaceRaised }}
+                              >
+                                <span className="text-sm font-semibold">{unit}</span>
+                                <span className="text-xs font-bold" style={{ color: record ? COLORS.accent : isDueSoon ? '#E07A5F' : COLORS.inkDim }}>
+                                  {record ? 'Filled' : isDueSoon ? 'Due soon' : 'Not filled'}
+                                </span>
+                              </button>
+                              {(isAdmin || isSafety) && (
+                                <button onClick={() => removeFuelTankUnit(unit)} className="px-2 text-sm" style={{ color: COLORS.inkDim }} aria-label={`Remove ${unit}`}>✕</button>
+                              )}
+                            </div>
                           );
                         })}
                       </div>
