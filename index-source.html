@@ -106,6 +106,7 @@
 
 <!-- PWA / Add to Home Screen -->
 <meta name="theme-color" content="#1B1F19" />
+<style>html,body{background:#1B1F19;}</style>
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -5687,9 +5688,129 @@ function cacheSet(key, value) {
     cacheWriteNow(key, v);
   }, 1500);
 }
+// iPhone/Android app only: a second copy of the few things the sign-in screen
+// needs (the name list, the names used on this phone) kept in the phone's own
+// app storage, which iOS doesn't clear the way it can clear a web view's
+// storage. If the web copy is ever missing at start-up (and the native copy
+// isn't), the native copy is put back and the app restarts once.
+const NATIVE_MIRROR_KEYS = ['cache_mechanics', 'cache_units', 'deviceMechanic', 'deviceUsers'];
+function nativePrefs() {
+  try {
+    const cap = window.Capacitor;
+    if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) return null;
+    return cap.registerPlugin('Preferences');
+  } catch (e) { return null; }
+}
+function nativeMirrorSnapshot() {
+  const p = nativePrefs();
+  if (!p) return;
+  NATIVE_MIRROR_KEYS.forEach((k) => {
+    try {
+      const v = localStorage.getItem(k);
+      if (v) p.set({ key: 'mirror_' + k, value: v }).catch(() => {});
+    } catch (e) { /* ignore */ }
+  });
+}
+function nativeMirrorRestore() {
+  const p = nativePrefs();
+  if (!p) return;
+  Promise.all(NATIVE_MIRROR_KEYS.map((k) =>
+    p.get({ key: 'mirror_' + k }).then((r) => [k, r && r.value]).catch(() => [k, null])
+  )).then((pairs) => {
+    let restored = false;
+    pairs.forEach(([k, v]) => {
+      try {
+        if (v && localStorage.getItem(k) === null) { localStorage.setItem(k, v); restored = true; }
+      } catch (e) { /* ignore */ }
+    });
+    try {
+      if (restored && !sessionStorage.getItem('mirrorReloaded')) {
+        sessionStorage.setItem('mirrorReloaded', '1');
+        location.reload();
+      }
+    } catch (e) { /* ignore */ }
+  });
+}
 if (typeof window !== 'undefined') {
-  window.addEventListener('pagehide', cacheFlushAll);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') cacheFlushAll(); });
+  window.addEventListener('pagehide', () => { cacheFlushAll(); nativeMirrorSnapshot(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { cacheFlushAll(); nativeMirrorSnapshot(); }
+  });
+  nativeMirrorRestore();
+  // Also save a native copy shortly after start-up, once the first data has arrived.
+  setTimeout(() => { cacheFlushAll(); nativeMirrorSnapshot(); }, 8000);
+}
+
+// Icon uploads. Two things made these hang in the iPhone app: the picked photo
+// was released by iOS the instant the file picker was cleared (which the old
+// code did right after starting the upload), and a full-size phone photo is far
+// bigger than an icon needs. So: copy the bytes out first, shrink to a small PNG,
+// then upload with a "no progress for 30 seconds" timeout so it fails loudly
+// instead of sitting on "Uploading…" forever.
+function readFileBytes(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error || new Error("Couldn't read that image."));
+    r.readAsArrayBuffer(file);
+  });
+}
+async function prepareIconBlob(file) {
+  const buf = await readFileBytes(file);
+  const copy = new Blob([buf], { type: file.type || 'image/png' });
+  try {
+    const url = URL.createObjectURL(copy);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('bad image'));
+      i.src = url;
+    });
+    const max = 512;
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    URL.revokeObjectURL(url);
+    const out = await new Promise((resolve) => c.toBlob(resolve, 'image/png'));
+    if (out && out.size > 0) return out;
+  } catch (e) { /* fall back to the plain copy below */ }
+  return copy;
+}
+function uploadIconBlob(path, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const ref = firebase.storage().ref(path);
+    const task = ref.put(blob, { contentType: blob.type || 'image/png' });
+    let finished = false;
+    let timer = null;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        try { task.cancel(); } catch (e) { /* ignore */ }
+        reject(new Error('The upload stalled — check your signal and try again.'));
+      }, 30000);
+    };
+    arm();
+    task.on('state_changed', (snap) => {
+      if (finished) return;
+      arm();
+      if (onProgress && snap.totalBytes) onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
+    }, (err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      reject(err);
+    }, () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      ref.getDownloadURL().then(resolve, reject);
+    });
+  });
 }
 
 // Map image storage (IndexedDB, not localStorage): map PNGs can be several
@@ -15752,6 +15873,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [machineIconOverrides, setMachineIconOverrides] = useState(() => cacheGet('machineIconOverrides', {})); // { [type]: imageUrl } — admin-uploaded custom icon, takes priority over MACHINE_ICON_IMAGES/SVGS/emoji
   const [unitIconOverrides, setUnitIconOverrides] = useState(() => cacheGet('unitIconOverrides', {})); // { [unitSlug]: imageUrl } — more specific than machineIconOverrides, takes top priority
   const [uploadingUnitIconSlug, setUploadingUnitIconSlug] = useState(null);
+  const [iconUploadPct, setIconUploadPct] = useState(0);
   const [uploadingMachineIconType, setUploadingMachineIconType] = useState(null);
   const [orders, setOrders] = useState(() => cacheGet('orders', []));
   const [currentMechanic, setCurrentMechanic] = useState(null);
@@ -19522,10 +19644,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   const uploadMachineIcon = async (type, file) => {
     setUploadingMachineIconType(type);
+    setIconUploadPct(0);
     try {
-      const storageRef = firebase.storage().ref(`mapImages/machine-icon-${type}-${Date.now()}.png`);
-      await storageRef.put(file);
-      const url = await storageRef.getDownloadURL();
+      const blob = await prepareIconBlob(file);
+      const url = await uploadIconBlob(`mapImages/machine-icon-${type}-${Date.now()}.png`, blob, setIconUploadPct);
       await saveMachineIconOverride(type, url);
     } catch (e) {
       alert("Couldn't upload that image — " + (e.message || 'check your signal and try again.'));
@@ -19537,10 +19659,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   const uploadUnitIcon = async (unitSlug, file) => {
     setUploadingUnitIconSlug(unitSlug);
+    setIconUploadPct(0);
     try {
-      const storageRef = firebase.storage().ref(`mapImages/unit-icon-${unitSlug}-${Date.now()}.png`);
-      await storageRef.put(file);
-      const url = await storageRef.getDownloadURL();
+      const blob = await prepareIconBlob(file);
+      const url = await uploadIconBlob(`mapImages/unit-icon-${unitSlug}-${Date.now()}.png`, blob, setIconUploadPct);
       await saveUnitIconOverride(unitSlug, url);
     } catch (e) {
       alert("Couldn't upload that image — " + (e.message || 'check your signal and try again.'));
@@ -25992,16 +26114,19 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                               className="text-xs font-semibold px-2 py-1.5 rounded-lg whitespace-nowrap cursor-pointer flex-shrink-0"
                               style={{ background: COLORS.surface, color: COLORS.accent, border: `1px solid ${COLORS.accent}` }}
                             >
-                              {isUploading ? 'Uploading…' : 'Upload'}
+                              {isUploading ? `Uploading… ${iconUploadPct}%` : 'Upload'}
                               <input
                                 type="file"
                                 accept="image/*"
                                 className="hidden"
                                 disabled={isUploading}
                                 onChange={(e) => {
-                                  const file = e.target.files && e.target.files[0];
-                                  if (file) uploadUnitIcon(uSlug, file);
-                                  e.target.value = '';
+                                  const input = e.target;
+                                  const file = input.files && input.files[0];
+                                  // Don't clear the picker until the photo has been copied
+                                  // and sent — clearing it early made iOS drop the file.
+                                  if (file) uploadUnitIcon(uSlug, file).finally(() => { try { input.value = ''; } catch (err) { /* ignore */ } });
+                                  else input.value = '';
                                 }}
                               />
                             </label>
