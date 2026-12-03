@@ -6304,9 +6304,34 @@ function resolveShiftEnd(startIso, endIso) {
   }
   return { out: endIso, error: null };
 }
+// End-of-shift production numbers each machine type records. Clock-out is never held up
+// for these: a shift with blanks gives the employee a "needs finishing" banner and the
+// safety coordinator a follow-up flag. (A typed 0 counts as filled in.) Only shifts that
+// started on or after the date this began are checked, so older records don't light up.
+const PRODUCTION_NUMBERS_REQUIRED_FROM = '2026-12-03';
+const PRODUCTION_NUMBER_FIELDS = {
+  buncher: [{ key: 'trees', label: 'Tree count' }],
+  skidder: [{ key: 'spruce', label: 'Spruce' }, { key: 'aspen', label: 'Aspen' }],
+  processor: [{ key: 'spruce', label: 'Spruce' }, { key: 'aspen', label: 'Aspen' }],
+  loader: [{ key: 'loadCount', label: 'Loads' }, { key: 'topPileCount', label: 'Top piles' }],
+};
+function missingProductionFields(shift, unitTypes) {
+  if (!shift || !shift.end || !shift.start) return [];
+  if (localDateFromIso(shift.start) < PRODUCTION_NUMBERS_REQUIRED_FROM) return [];
+  const fields = PRODUCTION_NUMBER_FIELDS[machineType(shift.machine, unitTypes)] || [];
+  return fields.filter((f) => {
+    const v = shift[f.key];
+    return v === '' || v == null || (typeof v === 'string' && v.trim() === '');
+  });
+}
 function approvalItemWarning(it) {
   if (it.kind === 'ts') { const e = it.raw; return e.clockIn && e.clockOut && new Date(e.clockOut) < new Date(e.clockIn) ? '⚠ Clock-out is before clock-in — hours are negative' : ''; }
-  if (it.kind === 'prod') { const sh = it.raw; return sh.start && sh.end && new Date(sh.end) < new Date(sh.start) ? '⚠ Clock-out is before clock-in — hours are negative' : ''; }
+  if (it.kind === 'prod') {
+    const sh = it.raw;
+    const neg = sh.start && sh.end && new Date(sh.end) < new Date(sh.start) ? '⚠ Clock-out is before clock-in — hours are negative' : '';
+    const miss = it.missing && it.missing.length ? '⚠ Production numbers not entered (' + it.missing.join(', ') + ') — follow up with ' + it.person : '';
+    return [neg, miss].filter(Boolean).join('  ');
+  }
   return '';
 }
 let MECHANIC_CREW = [];
@@ -6441,7 +6466,7 @@ function itemApprovalState(item, itemApprovals, tsApprovals, logApprovals) {
 }
 // Nothing dated before this is shown on the approvals page (or counted as waiting).
 const APPROVALS_START_DATE = '2026-10-01';
-function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, tsApprovals, logApprovals) {
+function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, tsApprovals, logApprovals, unitTypes) {
   const today = localDateStr();
   const out = [];
   (timesheets || []).forEach((e) => { if (e.clockOut && e.date && e.date >= APPROVALS_START_DATE) out.push({ id: e.id, kind: 'ts', person: e.mechanic, date: e.date, raw: e }); });
@@ -6451,7 +6476,10 @@ function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprov
     const date = l.start.slice(0, 10);
     if (date >= APPROVALS_START_DATE && (l.end || date < today)) out.push({ id: l.id, kind: 'log', person: l.driver, date, raw: l });
   });
-  out.forEach((it) => { it.state = itemApprovalState(it, itemApprovals, tsApprovals, logApprovals); });
+  out.forEach((it) => {
+    it.state = itemApprovalState(it, itemApprovals, tsApprovals, logApprovals);
+    if (it.kind === 'prod') it.missing = missingProductionFields(it.raw, unitTypes).map((f) => f.label);
+  });
   const kindOrder = { ts: 0, prod: 1, log: 2 };
   out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.person || '').localeCompare(b.person || '') || kindOrder[a.kind] - kindOrder[b.kind]);
   return out;
@@ -6551,6 +6579,73 @@ function ApprovalsPage({ items, selectedId, onSelect, showApproved, onToggleShow
         </div>
       ))}
     </React.Fragment>
+  );
+}
+// Safety coordinator / admin: production shifts that ended 12+ hours ago and still have blank numbers.
+function UnfinishedNumbersAdminBanner({ items, onOpen }) {
+  const old = (items || []).filter((it) => it.kind === 'prod' && it.missing && it.missing.length && it.raw.end && (Date.now() - new Date(it.raw.end).getTime()) > 12 * 3600 * 1000);
+  if (!old.length) return null;
+  const byPerson = {};
+  old.forEach((it) => { byPerson[it.person] = (byPerson[it.person] || 0) + 1; });
+  const names = Object.entries(byPerson).map(([n, c]) => (c > 1 ? `${n} (${c})` : n)).join(', ');
+  return (
+    <div className="max-w-3xl mx-auto rounded-lg p-3 mb-4 flex items-center justify-between gap-3" style={{ background: COLORS.surfaceRaised, border: `2px solid ${COLORS.accent}` }}>
+      <p className="text-sm font-semibold" style={{ color: COLORS.accent }}>⚠ Production numbers still not entered — follow up with: {names}</p>
+      <Btn onClick={onOpen}>Review</Btn>
+    </div>
+  );
+}
+// Employee: shows after clocking out with blank production numbers, until they're entered.
+function UnfinishedNumbersBanner({ shifts, unitTypes, onSave }) {
+  const [openId, setOpenId] = useState(null);
+  const [vals, setVals] = useState({});
+  const [err, setErr] = useState('');
+  const [saving, setSaving] = useState(false);
+  if (!shifts || shifts.length === 0) return null;
+  const openShift = openId ? shifts.find((s) => s.id === openId) : null;
+  const fields = openShift ? missingProductionFields(openShift, unitTypes) : [];
+  const save = async () => {
+    const patch = {};
+    for (const f of fields) {
+      const v = String(vals[f.key] == null ? '' : vals[f.key]).trim();
+      if (v === '' || isNaN(Number(v))) { setErr('Fill in every box. Type 0 if there were none.'); return; }
+      patch[f.key] = v;
+    }
+    setSaving(true);
+    try { await onSave(openShift.id, patch); setOpenId(null); setVals({}); setErr(''); } catch (e) { setErr("Couldn't save — check your signal and try again."); }
+    setSaving(false);
+  };
+  return (
+    <div className="rounded-lg p-4 mb-4" style={{ background: COLORS.surfaceRaised, border: `2px solid ${COLORS.accent}` }}>
+      <p className="font-display font-bold" style={{ color: COLORS.accent }}>⚠ Timesheet needs finishing</p>
+      <p className="text-xs mt-1 mb-3" style={{ color: COLORS.inkDim }}>Your production numbers weren't entered. Tap below to add them.</p>
+      {shifts.map((sh) => (
+        <div key={sh.id} className="mb-2">
+          <button
+            type="button"
+            onClick={() => { setOpenId(openId === sh.id ? null : sh.id); setVals({}); setErr(''); }}
+            className="w-full text-left rounded-lg px-3 py-3 text-sm font-semibold"
+            style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}`, color: COLORS.ink }}
+          >
+            {fmtDate(sh.start)} · {sh.machine} — enter numbers
+          </button>
+          {openId === sh.id && (
+            <div className="mt-2">
+              <div className="grid grid-cols-2 gap-3 mb-2">
+                {fields.map((f) => (
+                  <div key={f.key}>
+                    <p className="text-xs mb-1" style={{ color: COLORS.inkDim }}>{f.label}</p>
+                    <TextInput type="number" inputMode="numeric" placeholder="0" value={vals[f.key] == null ? '' : vals[f.key]} onChange={(e) => setVals((prev) => ({ ...prev, [f.key]: e.target.value }))} />
+                  </div>
+                ))}
+              </div>
+              {err && <p className="text-xs mb-2 font-semibold" style={{ color: '#E07A5F' }}>{err}</p>}
+              <Btn onClick={save} disabled={saving}>{saving ? '…' : 'Save'}</Btn>
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
   );
 }
 function ChangedItemsBanner({ count, onOpen }) {
@@ -20845,24 +20940,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       alert('Select or add a block number before clocking out.');
       return;
     }
-    // The end-of-shift production numbers for this machine must be filled in.
-    // A typed 0 counts; only a blank box blocks clock-out. This is the one gate
-    // for every clock-out, including the "forgot to clock out" date fix.
-    const blank = (v) => v === '' || v == null || (typeof v === 'string' && v.trim() === '');
-    const missing = [];
-    if (shiftType === 'buncher') {
-      if (blank(openProductionShift.trees)) missing.push('tree count');
-    } else if (shiftType === 'skidder' || shiftType === 'processor') {
-      if (blank(openProductionShift.spruce)) missing.push('spruce');
-      if (blank(openProductionShift.aspen)) missing.push('aspen');
-    } else if (shiftType === 'loader') {
-      if (blank(openProductionShift.loadCount)) missing.push('loads');
-      if (blank(openProductionShift.topPileCount)) missing.push('top piles');
-    }
-    if (missing.length) {
-      alert('Fill in your ' + missing.join(' and ') + ' before clocking out. Type 0 if there were none.');
-      return;
-    }
     setShowProductionClockOutReview(true);
   };
 
@@ -21765,7 +21842,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     writeItemApproval(id, rec).catch((e) => console.error('flag changed item failed', e));
   };
   const approvalItems = (isAdmin || isSafety)
-    ? buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, timesheetApprovals, driverLogApprovals)
+    ? buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, timesheetApprovals, driverLogApprovals, unitTypes)
     : [];
   const approvalPendingCount = approvalItems.filter((it) => it.state.status !== 'approved').length;
   const approvalChangedCount = approvalItems.filter((it) => it.state.status === 'changed').length;
@@ -23602,6 +23679,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           )}
 
           <ReceiptCard employee={currentMechanic} receipts={receipts} saving={savingReceipt} onSubmit={submitReceipt} />
+          <UnfinishedNumbersBanner
+            shifts={productionShifts.filter((sh) => sh.employee === currentMechanic && sh.end && sh.start && !isDayLocked(localDateFromIso(sh.start)) && missingProductionFields(sh, unitTypes).length > 0)}
+            unitTypes={unitTypes}
+            onSave={patchOneProductionShift}
+          />
           {openProductionShift && hoursOpenSince(openProductionShift.start) > STALE_OPEN_HOURS && (
             <StaleShiftBox
               startIso={openProductionShift.start}
@@ -24855,6 +24937,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         <OfflineBanner isOnline={isOnline} pendingCount={pendingWriteCount} />
         <LowVoltageBanner lowUnits={lowVoltageUnits} />
         {isSafety && <ChangedItemsBanner count={approvalChangedCount} onOpen={() => openApprovalsPage(screen)} />}
+        {(isSafety || isAdmin) && <UnfinishedNumbersAdminBanner items={approvalItems} onOpen={() => openApprovalsPage(screen)} />}
         <OilOverdueBanner overdueUnits={oilBannerUnits} />
         <SidebarMenu
           show={showSidebar}
