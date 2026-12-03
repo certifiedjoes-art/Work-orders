@@ -20845,6 +20845,24 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       alert('Select or add a block number before clocking out.');
       return;
     }
+    // The end-of-shift production numbers for this machine must be filled in.
+    // A typed 0 counts; only a blank box blocks clock-out. This is the one gate
+    // for every clock-out, including the "forgot to clock out" date fix.
+    const blank = (v) => v === '' || v == null || (typeof v === 'string' && v.trim() === '');
+    const missing = [];
+    if (shiftType === 'buncher') {
+      if (blank(openProductionShift.trees)) missing.push('tree count');
+    } else if (shiftType === 'skidder' || shiftType === 'processor') {
+      if (blank(openProductionShift.spruce)) missing.push('spruce');
+      if (blank(openProductionShift.aspen)) missing.push('aspen');
+    } else if (shiftType === 'loader') {
+      if (blank(openProductionShift.loadCount)) missing.push('loads');
+      if (blank(openProductionShift.topPileCount)) missing.push('top piles');
+    }
+    if (missing.length) {
+      alert('Fill in your ' + missing.join(' and ') + ' before clocking out. Type 0 if there were none.');
+      return;
+    }
     setShowProductionClockOutReview(true);
   };
 
