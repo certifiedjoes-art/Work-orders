@@ -19600,10 +19600,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // group automatically rather than needing to be inserted in any
   // particular spot here.
   const addFuelTankExtraUnit = async (name) => {
-    const trimmed = name.trim();
-    if (!trimmed || fuelTankLedgerUnits.includes(trimmed)) return;
+    let trimmed = name.trim();
+    if (!trimmed) return;
+    // Snap to the existing machine's exact spelling if the capitals differ.
+    const existing = [...units, ...fuelTankRealExtraUnits].find((u) => u.toLowerCase() === trimmed.toLowerCase());
+    if (existing) trimmed = existing;
+    if (fuelTankLedgerUnits.includes(trimmed)) return;
+    // Always add it to the ledger's own list (even if it's a machine that
+    // already exists in the app but isn't a truck/pickup), and clear any
+    // earlier "take off the ledger" hide for it.
     const base = fuelTankExtraUnits.filter((u) => u !== '!hide:' + trimmed);
-    const next = units.includes(trimmed) ? base : [...base, trimmed];
+    const isAutoListed = units.includes(trimmed) && ['truck', 'pickup'].includes(unitTypes[slugForUnit(trimmed)]);
+    const next = (isAutoListed || base.includes(trimmed)) ? base : [...base, trimmed];
     setFuelTankExtraUnits(next);
     cacheSet('fuelTankExtraUnits', next);
     await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
