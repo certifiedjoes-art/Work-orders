@@ -478,7 +478,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
           isCook ? '' : fmtT(e.lunchStart),
           isCook ? '' : fmtT(e.lunchEnd),
           isCook ? '' : (e.skippedLunch ? 'Yes' : 'No'),
-          isCook ? '' : hrs.toFixed(2),
+          isCook ? '' : Math.round(hrs * 100) / 100,
           jobsStr,
           '', '', '', '', '', '',
         ];
@@ -502,7 +502,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
           fmtT(s.start),
           fmtT(s.end),
           '', '', '',
-          hrs.toFixed(2),
+          Math.round(hrs * 100) / 100,
           '',
           type === 'buncher' ? (parseFloat(s.trees) || 0) : '',
           (type === 'skidder' || type === 'processor') ? (parseFloat(s.spruce) || 0) : '',
@@ -517,7 +517,10 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
         dateShown = true;
       });
     }
-    rows.push(['', '', '', '', '', '', '', totalLabel, total.toFixed(2), '', '', '', '', '', '', '']);
+    // Hours are written as real numbers (not text) so Excel can add them up; the totals under the
+    // columns are live SUM formulas, filled in after the sheet is built (see below).
+    const monthTotalIdx = rows.length;
+    rows.push(['', '', '', '', '', '', '', totalLabel, Math.round(total * 100) / 100, '', '', '', '', '', '', '']);
     if (prod.buncher || prod.sp || prod.loader) {
       // This person's own production totals for the whole month, under each column.
       rows.push(['', '', '', '', '', '', '', 'Production totals:', '', '',
@@ -534,18 +537,46 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     // Receipts this person photographed for reimbursement, right under
     // their month total.
     const myReceipts = receiptsByMechanic[name] || [];
+    let totalOwedIdx = -1, recFirstIdx = -1, recLastIdx = -1, owedValue = 0;
     if (myReceipts.length > 0) {
       const sumR = myReceipts.reduce((sum, r) => sum + (parseFloat(r.amount) || 0), 0);
       rows.push(['', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
       rows.push([`REIMBURSE ${name.toUpperCase()} — RECEIPTS FOR COMPANY PURCHASES`, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
       rows.push(['Date', 'Amount ($)', '', 'What it was for', '', '', '', '', 'Receipt photo (click to open; also attached to email)', '', '', '', '', '', '', '']);
+      recFirstIdx = rows.length;
       myReceipts.forEach((r) => {
         rows.push([r.date, r.amount === '' || r.amount == null ? '' : (parseFloat(r.amount) || r.amount), '', r.note || '', '', '', '', '', r.fname, '', '', '', '', '', '', '']);
       });
-      rows.push([`TOTAL OWED TO ${name.toUpperCase()}:`, sumR.toFixed(2), '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+      recLastIdx = rows.length - 1;
+      totalOwedIdx = rows.length;
+      owedValue = Math.round(sumR * 100) / 100;
+      rows.push([`TOTAL OWED TO ${name.toUpperCase()}:`, owedValue, '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
     }
 
     const ws = XLSX.utils.aoa_to_sheet(rows);
+    // Real numbers shown to two decimals, and live SUM formulas for the totals (so if the
+    // bookkeeper edits a day, the totals follow). Row 1 is the header; day rows are 2..monthTotalIdx.
+    for (let r = 1; r < monthTotalIdx; r++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c: 8 })];
+      if (cell && cell.t === 'n') cell.z = '0.00';
+    }
+    const setSum = (r, c, col, value, fmt) => {
+      ws[XLSX.utils.encode_cell({ r, c })] = { t: 'n', f: `SUM(${col}2:${col}${monthTotalIdx})`, v: value, z: fmt };
+    };
+    setSum(monthTotalIdx, 8, 'I', Math.round(total * 100) / 100, '0.00');
+    if (prod.buncher || prod.sp || prod.loader) {
+      const pr = monthTotalIdx + 1;
+      if (prod.buncher) setSum(pr, 11, 'L', prod.trees, '0');
+      if (prod.sp) { setSum(pr, 12, 'M', prod.spruce, '0'); setSum(pr, 13, 'N', prod.aspen, '0'); }
+      if (prod.loader) { setSum(pr, 14, 'O', prod.loads, '0'); setSum(pr, 15, 'P', prod.piles, '0'); }
+    }
+    if (totalOwedIdx >= 0) {
+      for (let r = recFirstIdx; r <= recLastIdx; r++) {
+        const cell = ws[XLSX.utils.encode_cell({ r, c: 1 })];
+        if (cell && cell.t === 'n') cell.z = '0.00';
+      }
+      ws[XLSX.utils.encode_cell({ r: totalOwedIdx, c: 1 })] = { t: 'n', f: `SUM(B${recFirstIdx + 1}:B${recLastIdx + 1})`, v: owedValue, z: '0.00' };
+    }
     // Make each receipt's file name a clickable link to the photo.
     myReceipts.forEach((r, i) => {
       const rowIdx = rows.length - 1 - myReceipts.length + i; // 0-based row of this receipt
