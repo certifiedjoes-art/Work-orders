@@ -5490,6 +5490,21 @@ function ManageMapsOverlay({ maps, onAdd, onTogglePublic, onSetDefault, onDelete
 // The Diagnostics page (what each employee sees) is for this one person only.
 const DIAGNOSTICS_OWNER = 'Joe';
 const EXAMPLE_VIEW_NAME = 'Example Employee';
+// Phone app only: a small status line so we can see whether background sending is working.
+function KeepAliveStatus() {
+  const [, tick] = React.useState(0);
+  React.useEffect(() => { const i = setInterval(() => tick((n) => n + 1), 3000); return () => clearInterval(i); }, []);
+  const cap = window.Capacitor;
+  if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) return null;
+  const ka = window.__keepAlive || {};
+  const waiting = loadPendingWrites().length;
+  const when = ka.lastWake ? new Date(ka.lastWake).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : 'none yet';
+  return (
+    <p className="text-xs mb-3 px-1" style={{ color: COLORS.inkDim }}>
+      Background send: {ka.running ? 'on' : 'off'} · last wake-up: {when} · waiting to send: {waiting}{ka.error ? ' · ' + ka.error : ''}
+    </p>
+  );
+}
 function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, isProduction, onOpenBoard, onNavigate, onLogout, onCheckUpdates, t }) {
   if (!show) return null;
   const item = (icon, label, onClick, color) => (
@@ -5557,6 +5572,7 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, is
 
           <div className="h-px my-4" style={{ background: COLORS.line }} />
 
+          <KeepAliveStatus />
           {item('🚪', t('logout'), onLogout, '#E07A5F')}
         </div>
       </div>
@@ -6315,15 +6331,24 @@ const PRODUCTION_NUMBER_FIELDS = {
   processor: [{ key: 'spruce', label: 'Spruce' }, { key: 'aspen', label: 'Aspen' }],
   loader: [{ key: 'loadCount', label: 'Loads' }, { key: 'topPileCount', label: 'Top piles' }],
 };
-function missingProductionFields(shift, unitTypes) {
-  if (!shift || !shift.end || !shift.start) return [];
-  if (localDateFromIso(shift.start) < PRODUCTION_NUMBERS_REQUIRED_FROM) return [];
+// Which of this machine's production numbers are still blank (a typed 0 is filled in).
+function blankProductionFields(shift, unitTypes) {
+  if (!shift) return [];
   const fields = PRODUCTION_NUMBER_FIELDS[machineType(shift.machine, unitTypes)] || [];
   return fields.filter((f) => {
     const v = shift[f.key];
     return v === '' || v == null || (typeof v === 'string' && v.trim() === '');
   });
 }
+// Same, but for the reminder banners: only ended shifts that started on/after the start date.
+// (Clock-out itself is blocked until the numbers are in; this catches anything that still
+// ends up blank some other way, such as an admin edit or an old shift.)
+function missingProductionFields(shift, unitTypes) {
+  if (!shift || !shift.end || !shift.start) return [];
+  if (localDateFromIso(shift.start) < PRODUCTION_NUMBERS_REQUIRED_FROM) return [];
+  return blankProductionFields(shift, unitTypes);
+}
+const productionNumbersMessage = (blank) => 'Fill in your ' + blank.map((f) => f.label.toLowerCase()).join(' and ') + ' before clocking out. Type 0 if there were none.';
 function approvalItemWarning(it) {
   if (it.kind === 'ts') { const e = it.raw; return e.clockIn && e.clockOut && new Date(e.clockOut) < new Date(e.clockIn) ? '⚠ Clock-out is before clock-in — hours are negative' : ''; }
   if (it.kind === 'prod') {
@@ -6466,7 +6491,7 @@ function itemApprovalState(item, itemApprovals, tsApprovals, logApprovals) {
 }
 // Nothing dated before this is shown on the approvals page (or counted as waiting).
 const APPROVALS_START_DATE = '2026-10-01';
-function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, tsApprovals, logApprovals, unitTypes) {
+function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, tsApprovals, logApprovals, unitTypes, showMissingNumbers) {
   const today = localDateStr();
   const out = [];
   (timesheets || []).forEach((e) => { if (e.clockOut && e.date && e.date >= APPROVALS_START_DATE) out.push({ id: e.id, kind: 'ts', person: e.mechanic, date: e.date, raw: e }); });
@@ -6478,7 +6503,8 @@ function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprov
   });
   out.forEach((it) => {
     it.state = itemApprovalState(it, itemApprovals, tsApprovals, logApprovals);
-    if (it.kind === 'prod') it.missing = missingProductionFields(it.raw, unitTypes).map((f) => f.label);
+    // Missing production numbers are a follow-up item for the safety coordinator only.
+    if (it.kind === 'prod' && showMissingNumbers) it.missing = missingProductionFields(it.raw, unitTypes).map((f) => f.label);
   });
   const kindOrder = { ts: 0, prod: 1, log: 2 };
   out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.person || '').localeCompare(b.person || '') || kindOrder[a.kind] - kindOrder[b.kind]);
@@ -7766,6 +7792,7 @@ function loadPendingWrites() {
 }
 function savePendingWrites(queue) {
   cacheSet('pendingWrites', queue);
+  try { window.dispatchEvent(new Event('pendingwrites')); } catch (e) { /* ignore */ }
 }
 // Firebase .once() never fails on a weak or missing signal; it just waits. This gives any such wait a time
 // limit so the caller's offline fallback (the catch) runs instead of the screen sitting dead.
@@ -17059,6 +17086,14 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // gets the chance to actually send (app closed, phone storage cleared
   // by the OS) is genuinely lost, so surfacing this matters.
   useEffect(() => {
+    const onQueueChange = () => setPendingWriteCount(loadPendingWrites().length);
+    window.addEventListener('pendingwrites', onQueueChange);
+    // Coming back to the app (unlocking, switching back) sends anything waiting right away.
+    const onVisible = () => { if (document.visibilityState === 'visible') flushPendingWrites().then(onQueueChange).catch(() => {}); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { window.removeEventListener('pendingwrites', onQueueChange); document.removeEventListener('visibilitychange', onVisible); };
+  }, []);
+  useEffect(() => {
     const tick = () => flushPendingWrites().then(() => setPendingWriteCount(loadPendingWrites().length));
     tick();
     const interval = setInterval(tick, 15000);
@@ -20940,6 +20975,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       alert('Select or add a block number before clocking out.');
       return;
     }
+    // Clock-out is held until the production numbers are in. A typed 0 counts.
+    const blank = blankProductionFields(openProductionShift, unitTypes);
+    if (blank.length) { alert(productionNumbersMessage(blank)); return; }
     setShowProductionClockOutReview(true);
   };
 
@@ -21447,28 +21485,55 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMechanic, !!openEntry, !!openProductionShift, shiftCheck.done]);
 
-  // Android app only: while a shift is open, run Android's "foreground service" (a small
-  // ongoing notification) so the phone keeps the app alive with the screen locked and the
-  // unsent-changes queue keeps trying to send whenever signal comes back. It stops as soon
-  // as the shift is closed. Does nothing in a browser or on iPhone.
+  // Phone apps (Android and iPhone): keep the app alive in the background — Android's "foreground
+  // service" (a small ongoing notification) / iPhone's background location — so unsent changes
+  // keep trying to send with the screen locked and go out as soon as signal returns. It runs while a
+  // shift is open AND while anything is still waiting to send (so a clock-out made with no signal
+  // still gets sent), and shuts itself off the moment everything has been sent. Every location
+  // update also tries to send what's waiting. Does nothing in a browser.
+  const keepAlivePending = pendingWriteCount > 0;
   useEffect(() => {
     const cap = window.Capacitor;
     if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) return undefined;
-    if (window.__viewAs || !currentMechanic || !(openEntry || openProductionShift)) return undefined;
+    const shiftOpen = !!(currentMechanic && (openEntry || openProductionShift));
+    if (window.__viewAs || !(shiftOpen || keepAlivePending)) return undefined;
     let plugin = null;
     try { plugin = cap.registerPlugin('BackgroundGeolocation'); } catch (e) { return undefined; }
+    const ka = window.__keepAlive || (window.__keepAlive = {});
     let watcherId = null;
     let cancelled = false;
+    const stop = () => {
+      if (watcherId) { plugin.removeWatcher({ id: watcherId }).catch(() => {}); watcherId = null; }
+      ka.running = false;
+    };
     plugin.addWatcher(
-      { backgroundTitle: 'Harder Work Orders', backgroundMessage: 'Your shift is open. Keeping it saved.', requestPermissions: true, stale: false, distanceFilter: 100 },
-      () => {}
-    ).then((id) => { if (cancelled) plugin.removeWatcher({ id }).catch(() => {}); else watcherId = id; }).catch(() => {});
+      {
+        backgroundTitle: 'Harder Work Orders',
+        backgroundMessage: keepAlivePending ? 'Sending your timecard…' : 'Your shift is open. Keeping it saved.',
+        requestPermissions: true,
+        stale: false,
+        distanceFilter: keepAlivePending ? 0 : 100,
+      },
+      (location, error) => {
+        if (error) { ka.error = String(error.code || error.message || 'error'); return; }
+        ka.lastWake = Date.now();
+        if (loadPendingWrites().length > 0) {
+          flushPendingWrites().then(() => setPendingWriteCount(loadPendingWrites().length)).catch(() => {});
+        }
+      }
+    ).then((id) => {
+      if (cancelled) { plugin.removeWatcher({ id }).catch(() => {}); return; }
+      watcherId = id; ka.running = true; ka.error = '';
+    }).catch((e) => { ka.running = false; ka.error = String((e && e.message) || e); });
+    // Safety valve: if something in the queue can never send, don't leave the location on forever.
+    const cap24 = (!shiftOpen && keepAlivePending) ? setTimeout(stop, 24 * 3600 * 1000) : null;
     return () => {
       cancelled = true;
-      if (watcherId) plugin.removeWatcher({ id: watcherId }).catch(() => {});
+      if (cap24) clearTimeout(cap24);
+      stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentMechanic, !!openEntry, !!openProductionShift]);
+  }, [currentMechanic, !!openEntry, !!openProductionShift, keepAlivePending]);
 
   // Prompt to clock in once per login, if they haven't already for today.
   // Mechanics only — production employees already get a clear "Not clocked
@@ -21842,7 +21907,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     writeItemApproval(id, rec).catch((e) => console.error('flag changed item failed', e));
   };
   const approvalItems = (isAdmin || isSafety)
-    ? buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, timesheetApprovals, driverLogApprovals, unitTypes)
+    ? buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, timesheetApprovals, driverLogApprovals, unitTypes, isSafety)
     : [];
   const approvalPendingCount = approvalItems.filter((it) => it.state.status !== 'approved').length;
   const approvalChangedCount = approvalItems.filter((it) => it.state.status === 'changed').length;
@@ -23689,6 +23754,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               startIso={openProductionShift.start}
               title={'You never ended your shift on ' + fmtDate(openProductionShift.start)}
               onSave={async (iso) => {
+                const blank = blankProductionFields(openProductionShift, unitTypes);
+                if (blank.length) { alert(productionNumbersMessage(blank)); return; }
                 await patchOneProductionShift(openProductionShift.id, { end: iso });
                 if (TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) await endMachineTrack('productionShift', openProductionShift.id);
               }}
@@ -24937,7 +25004,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         <OfflineBanner isOnline={isOnline} pendingCount={pendingWriteCount} />
         <LowVoltageBanner lowUnits={lowVoltageUnits} />
         {isSafety && <ChangedItemsBanner count={approvalChangedCount} onOpen={() => openApprovalsPage(screen)} />}
-        {(isSafety || isAdmin) && <UnfinishedNumbersAdminBanner items={approvalItems} onOpen={() => openApprovalsPage(screen)} />}
+        {isSafety && <UnfinishedNumbersAdminBanner items={approvalItems} onOpen={() => openApprovalsPage(screen)} />}
         <OilOverdueBanner overdueUnits={oilBannerUnits} />
         <SidebarMenu
           show={showSidebar}
