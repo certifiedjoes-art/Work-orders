@@ -2654,6 +2654,55 @@ function OfflineBanner({ isOnline, pendingCount }) {
 }
 
 // Shown on the main Shift screen when a shift has been open a very long time (almost certainly forgotten).
+// Banked hours (WT1 15-hour cap): hours that went over 15 on a sheet are held
+// here. The employee picks one of their own sheets that has room — preferring
+// the same month the hours were banked in — and moves hours onto it.
+function BankedHoursCard({ shifts, onAdd }) {
+  const [open, setOpen] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const mine = (shifts || []).filter((x) => shiftIsCapped(x.machine));
+  const balance = bankedBalanceFor(mine);
+  if (balance <= 0) return null;
+  const monthOf = (iso) => localDateFromIso(iso).slice(0, 7);
+  const months = new Set([localDateStr().slice(0, 7)]);
+  mine.filter((x) => shiftBankedOutHours(x) > 0 && x.start).forEach((x) => months.add(monthOf(x.start)));
+  const rows = mine
+    .filter((x) => x.end && x.start && months.has(monthOf(x.start)))
+    .map((x) => ({ x, room: Math.floor((SHIFT_MAX_HOURS - (Math.round(shiftRawHours(x) * 2) / 2 + shiftBankedInHours(x))) * 2) / 2 }))
+    .filter((r) => r.room >= 0.5)
+    .sort((a, b) => new Date(a.x.start) - new Date(b.x.start));
+  return (
+    <div className="rounded-lg p-4 mb-5" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
+      <p className="text-sm font-semibold mb-1">⏱ Banked hours: {fmtHours(balance)}</p>
+      <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>These are hours over {SHIFT_MAX_HOURS} on a timesheet. Add them to a day that has room.</p>
+      {!open ? (
+        <Btn onClick={() => setOpen(true)}>Add banked hours to a day</Btn>
+      ) : rows.length === 0 ? (
+        <p className="text-xs" style={{ color: COLORS.inkDim }}>No days with room this month yet.</p>
+      ) : (
+        <div className="space-y-2">
+          {rows.map(({ x, room }) => {
+            const add = Math.min(balance, room);
+            return (
+              <div key={x.id} className="flex items-center justify-between gap-2 rounded-lg px-3 py-2" style={{ background: COLORS.surfaceRaised }}>
+                <span className="text-xs">{fmtDate(x.start)} · {fmtHours(shiftTotalHours(x))} <span style={{ color: COLORS.inkDim }}>(room {fmtHours(room)})</span></span>
+                <button
+                  disabled={busy}
+                  onClick={async () => { setBusy(true); try { await onAdd(x, add); } finally { setBusy(false); } }}
+                  className="text-xs font-semibold px-3 py-2 rounded-lg"
+                  style={{ background: COLORS.accent, color: '#1B1F19' }}
+                >
+                  Add {fmtHours(add)}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StaleShiftBox({ startIso, title, onSave }) {
   const [val, setVal] = React.useState('');
   const pad = (n) => String(n).padStart(2, '0');
@@ -3380,7 +3429,10 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
     return new Date(`${dateStr}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`).toISOString();
   };
   const effectiveEnd = fixingDate && !isSwitch ? combineDateWithNowTime(clockOutDate) : new Date().toISOString();
-  const previewHours = Math.max(0, (new Date(effectiveEnd) - new Date(shift.start)) / 1000 / 60 / 60);
+  const previewHoursRaw = Math.max(0, (new Date(effectiveEnd) - new Date(shift.start)) / 1000 / 60 / 60);
+  const overCap = shiftIsCapped(shift.machine) && previewHoursRaw > SHIFT_MAX_HOURS;
+  const bankedPreview = overCap ? Math.round((previewHoursRaw - SHIFT_MAX_HOURS) * 2) / 2 : 0;
+  const previewHours = overCap ? SHIFT_MAX_HOURS : previewHoursRaw;
   const activeType = machineType(shift.machine, unitTypes);
   const extraHours = (shift.extraTasks || []).reduce((sum, t) => sum + (parseFloat(t.hours) || 0), 0);
   return (
@@ -3428,6 +3480,11 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
           )}
           {extraHours > 0 && (
             <div className="flex justify-between text-sm"><span style={{ color: COLORS.inkDim }}>Extra (billing only)</span><span>{fmtHours(extraHours)}</span></div>
+          )}
+          {overCap && (
+            <p className="text-xs font-semibold" style={{ color: '#E5A93B' }}>
+              ⚠ Timesheets can't go over {SHIFT_MAX_HOURS} hours. This one will close at {SHIFT_MAX_HOURS} h and the other {fmtHours(bankedPreview)} will be saved as banked hours you can add to another day.
+            </p>
           )}
           <div className="flex justify-between pt-2" style={{ borderTop: `1px solid ${COLORS.line}` }}>
             <span className="font-semibold">Total</span>
@@ -5223,7 +5280,7 @@ function TrackProductionDetail({ track, shifts, unitTypes, onClose }) {
         <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>{fmtDate(track.startedAt)} · {(track.points || []).length} track points</p>
         {dayShifts.length === 0 && <p className="text-sm" style={{ color: COLORS.inkDim }}>No production shift found for this machine on this day.</p>}
         {dayShifts.map((sh) => {
-          const hrs = sh.start && sh.end ? (new Date(sh.end) - new Date(sh.start)) / 3600000 : null;
+          const hrs = sh.start && sh.end ? shiftTotalHours(sh) : null;
           const downMin = (sh.downtimeLog || []).reduce((sum, d) => {
             const st = d.start || d.time; const en = d.end;
             return st && en ? sum + (new Date(en) - new Date(st)) / 60000 : sum;
@@ -8344,6 +8401,60 @@ function unitNeedsPlate(type) {
 function machineType(name, unitTypesMap) {
   return (unitTypesMap || {})[slugForUnit(name || '')];
 }
+// 15-hour cap on WT1 timesheets. A sheet closes at 15 h at most; anything
+// beyond that is "banked" on the shift (bankedOut) and the employee can later
+// move it onto one of their own sheets that has room (bankedIn on that sheet).
+const SHIFT_MAX_HOURS = 15;
+const SHIFT_CAPPED_MACHINES = ['WT1'];
+function shiftIsCapped(machine) { return SHIFT_CAPPED_MACHINES.includes(String(machine || '').trim().toUpperCase()); }
+function shiftBankedInHours(s) { return ((s && s.bankedIn) || []).reduce((a, b) => a + (parseFloat(b && b.hours) || 0), 0); }
+function shiftBankedOutHours(s) { return parseFloat(s && s.bankedOut) || 0; }
+function shiftRawHours(s) { return s && s.start && s.end ? Math.max(0, (new Date(s.end) - new Date(s.start)) / 3600000) : 0; }
+function shiftTotalHours(s) { return shiftRawHours(s) + shiftBankedInHours(s); }
+// The patch that closes a shift at endIso — capped at 15 h (excess banked) for capped machines.
+function shiftCapPatch(shift, endIso) {
+  if (!shift || !shiftIsCapped(shift.machine) || !shift.start) return { end: endIso };
+  const raw = (new Date(endIso) - new Date(shift.start)) / 3600000;
+  if (!(raw > SHIFT_MAX_HOURS)) return { end: endIso };
+  const banked = Math.round((raw - SHIFT_MAX_HOURS) * 2) / 2;
+  return { end: new Date(new Date(shift.start).getTime() + SHIFT_MAX_HOURS * 3600000).toISOString(), bankedOut: banked };
+}
+// WT1 clock-in must match the driver log. Returns the log's first on-duty/driving
+// start for the day the shift began (ISO), or null when there's nothing to compare
+// (no log that day, or the driver was already on duty at midnight carrying over).
+const LOG_MATCH_MINUTES = 15;
+function driverLogDutyStartIso(driver, startIso, logs) {
+  if (!driver || !startIso) return null;
+  const isDuty = (st) => st === 'driving' || st === 'onDuty';
+  const dayStr = localDateFromIso(startIso);
+  const dayStartMs = new Date(dayStr + 'T00:00:00').getTime();
+  let best = null;
+  let carried = false;
+  (logs || []).filter((l) => l && l.driver === driver).forEach((l) => {
+    const sorted = [...(l.statusChanges || [])].filter((c) => c && c.time).sort((a, b) => new Date(a.time) - new Date(b.time));
+    const before = sorted.filter((c) => new Date(c.time).getTime() < dayStartMs);
+    if (before.length && isDuty(before[before.length - 1].status)) carried = true;
+    sorted.forEach((c, i) => {
+      if (!isDuty(c.status) || localDateFromIso(c.time) !== dayStr) return;
+      const prev = sorted[i - 1];
+      if (prev && isDuty(prev.status)) return;
+      const t = new Date(c.time).getTime();
+      if (best === null || t < best) best = t;
+    });
+  });
+  if (carried || best === null) return null;
+  return new Date(best).toISOString();
+}
+function winchLogMismatch(shift, logs) {
+  if (!shift || !shiftIsCapped(shift.machine) || !shift.start) return null;
+  const logIso = driverLogDutyStartIso(shift.employee, shift.start, logs);
+  if (!logIso) return null;
+  return Math.abs(new Date(shift.start) - new Date(logIso)) / 60000 > LOG_MATCH_MINUTES ? logIso : null;
+}
+// Banked balance = everything banked out of this person's sheets minus what they've moved onto sheets.
+function bankedBalanceFor(shifts) {
+  return Math.max(0, (shifts || []).reduce((a, x) => a + shiftBankedOutHours(x) - shiftBankedInHours(x), 0));
+}
 function productionSummary(s, unitTypesMap) {
   const type = machineType(s.machine, unitTypesMap);
   if (type === 'buncher') return s.trees ? `${s.trees} trees` : '—';
@@ -10659,7 +10770,7 @@ function ProductionShiftHistory({ shifts, editingId, onEdit, onCancelEdit, onSav
               </div>
               <div className="flex justify-between items-center mt-1">
                 <span className="text-xs" style={{ color: COLORS.inkDim }}>{s.block ? `Block ${s.block}` : ''}</span>
-                <span className="text-xs font-mono" style={{ color: COLORS.accent }}>{fmtHours((new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60)}</span>
+                <span className="text-xs font-mono" style={{ color: COLORS.accent }}>{fmtHours(shiftTotalHours(s))}</span>
               </div>
               {machineType(s.machine, unitTypes) === 'fuel' && s.fuelLog && Object.keys(s.fuelLog).length > 0 && (
                 <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>
@@ -15372,7 +15483,7 @@ function DriverStatusChangeEditRow({ change, onSave, onCancel }) {
 // is an editable form (input boxes) and isn't meant to be read on paper.
 function PrintableProductionShift({ shift, unitTypes }) {
   const activeType = machineType(shift.machine, unitTypes);
-  const hours = shift.start && shift.end ? (new Date(shift.end) - new Date(shift.start)) / 1000 / 60 / 60 : null;
+  const hours = shift.start && shift.end ? shiftTotalHours(shift) : null;
   const fuelEntries = shift.fuelLog ? Object.entries(shift.fuelLog).filter(([, v]) => v && v[0]) : [];
 
   return (
@@ -20976,7 +21087,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     await patchOneProductionShift(openProductionShift.id, patch);
   };
 
-  const attemptProductionClockOut = () => {
+  const attemptProductionClockOut = async () => {
     if (!openProductionShift) return;
     const shiftType = machineType(openProductionShift.machine, unitTypes);
     if (shiftType !== 'fuel' && shiftType !== 'winch' && !openProductionShift.block) {
@@ -20986,7 +21097,17 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // Clock-out is held until the production numbers are in. A typed 0 counts.
     const blank = blankProductionFields(openProductionShift, unitTypes);
     if (blank.length) { alert(productionNumbersMessage(blank)); return; }
+    if (!(await checkClockInMatchesLog(openProductionShift))) return;
     setShowProductionClockOutReview(true);
+  };
+  // WT1: the clock-in has to be within 15 minutes of when the driver log shows the day starting.
+  // Blocks the clock-out and offers a one-tap fix. Clock-out time isn't compared.
+  const checkClockInMatchesLog = async (shift) => {
+    const logIso = winchLogMismatch(shift, driverLogs);
+    if (!logIso) return true;
+    const ok = window.confirm(`Your clock-in (${fmtTime(shift.start)}) doesn't match your driver log (${fmtTime(logIso)}). They have to be within ${LOG_MATCH_MINUTES} minutes of each other.\n\nPress OK to change your clock-in to ${fmtTime(logIso)}, then clock out again. Or press Cancel and fix your driver log.`);
+    if (ok) await patchOneProductionShift(shift.id, { start: logIso });
+    return false;
   };
 
   // Stop hours at clock-out, unless the operator typed their own. Clocking
@@ -21029,7 +21150,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // A back-dated clock-out ("forgot to clock out yesterday") can't use
     // today's reading — hours stay as typed in that case.
     const hoursPatch = endOverride ? {} : await autoEndHoursPatch(openProductionShift);
-    await patchOpenProductionShift({ end: endIso, signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch });
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch });
     // Earlier stretches of the same day (quick switches) get this same signature, so the whole day is signed.
     if (openProductionShift && openProductionShift.groupId) {
       const gid = openProductionShift.groupId;
@@ -21062,7 +21183,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const switchIso = new Date().toISOString();
     const groupId = cur.groupId || cur.id;
     const hoursPatch = await autoEndHoursPatch(cur);
-    await patchOneProductionShift(cur.id, { end: switchIso, groupId, switchedTo: newMachine, ...hoursPatch });
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso), groupId, switchedTo: newMachine, ...hoursPatch });
     refreshEndHoursInBackground(cur.id, cur.machine);
     if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
       await endMachineTrack('productionShift', cur.id);
@@ -21083,7 +21204,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const switchIso = new Date().toISOString();
     const groupId = cur.groupId || cur.id;
     const hoursPatch = await autoEndHoursPatch(cur);
-    await patchOneProductionShift(cur.id, { end: switchIso, groupId, switchedToBlock: newBlock, ...hoursPatch });
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso), groupId, switchedToBlock: newBlock, ...hoursPatch });
     refreshEndHoursInBackground(cur.id, cur.machine);
     if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
       await endMachineTrack('productionShift', cur.id);
@@ -21121,7 +21242,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const newMachine = pendingSwitchMachine;
     const switchIso = new Date().toISOString();
     const hoursPatch = await autoEndHoursPatch(openProductionShift);
-    await patchOpenProductionShift({ end: switchIso, signature: signatureDataUrl, signedAt: switchIso, ...hoursPatch });
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, switchIso), signature: signatureDataUrl, signedAt: switchIso, ...hoursPatch });
     if (openProductionShift) refreshEndHoursInBackground(openProductionShift.id, openProductionShift.machine);
     if (openProductionShift && TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) {
       await endMachineTrack('productionShift', openProductionShift.id);
@@ -21303,6 +21424,17 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   MECHANIC_CREW = (mechanics || []).filter((m) => m && jobTypeFor(m) === 'mechanic').sort((a, b) => a.localeCompare(b));
   const updateProductionShift = async (id, patch) => {
+    if (patch && !isAdmin && (patch.start !== undefined || patch.end !== undefined)) {
+      const prev0 = productionShifts.find((x) => x.id === id);
+      if (prev0 && shiftIsCapped(prev0.machine)) {
+        const merged = { ...prev0, ...patch };
+        const changed = String(merged.start) !== String(prev0.start) || String(merged.end) !== String(prev0.end);
+        if (changed && shiftRawHours(merged) > SHIFT_MAX_HOURS) {
+          alert(`Timesheets can't go over ${SHIFT_MAX_HOURS} hours. Check the start and end times.`);
+          return;
+        }
+      }
+    }
     if (patch && patch.downtimeLog) {
       const prevShift = productionShifts.find((x) => x.id === id) || {};
       const prevLog = prevShift.downtimeLog || [];
@@ -22144,7 +22276,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         lastEmployee = s.employee;
         if (s._blankDay) { rows.push([s.employee, s._blankDay, '', '', '', '', '', '', '', '', '', '']); return; }
         // Shift hours round to the nearest half hour (same as mechanic entries); extra tasks and downtime below stay as entered.
-        const hours = s.start && s.end ? Math.round(((new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60) * 2) / 2 : 0;
+        const hours = s.start && s.end ? Math.round(shiftRawHours(s) * 2) / 2 + shiftBankedInHours(s) : 0;
         const extraHours = (s.extraTasks || []).reduce((sum, t) => sum + (parseFloat(t.hours) || 0), 0);
         const downtimeLog = s.downtimeLog || [];
         const downtimeHours = downtimeLog.reduce((sum, d) => sum + (d.start && d.end ? (new Date(d.end) - new Date(d.start)) / 1000 / 60 / 60 : 0), 0);
@@ -23757,6 +23889,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             unitTypes={unitTypes}
             onSave={patchOneProductionShift}
           />
+          <BankedHoursCard
+            shifts={productionShifts.filter((sh) => sh.employee === currentMechanic)}
+            onAdd={(target, hrs) => patchOneProductionShift(target.id, { bankedIn: [...(target.bankedIn || []), { hours: hrs, at: new Date().toISOString() }] })}
+          />
           {openProductionShift && hoursOpenSince(openProductionShift.start) > STALE_OPEN_HOURS && (
             <StaleShiftBox
               startIso={openProductionShift.start}
@@ -23764,6 +23900,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               onSave={async (iso) => {
                 const blank = blankProductionFields(openProductionShift, unitTypes);
                 if (blank.length) { alert(productionNumbersMessage(blank)); return; }
+                if (!(await checkClockInMatchesLog(openProductionShift))) return;
+                if (shiftIsCapped(openProductionShift.machine) && (new Date(iso) - new Date(openProductionShift.start)) / 3600000 > SHIFT_MAX_HOURS) {
+                  alert(`That's more than ${SHIFT_MAX_HOURS} hours. Timesheets can't go over ${SHIFT_MAX_HOURS} hours, so enter the time you actually finished.`);
+                  return;
+                }
                 await patchOneProductionShift(openProductionShift.id, { end: iso });
                 if (TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) await endMachineTrack('productionShift', openProductionShift.id);
               }}
@@ -24890,7 +25031,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // ProductionShiftCard/EditCard) — only the ordering is merged.
     const productionHoursByEmployee = {};
     filteredProduction.forEach((s) => {
-      if (s.start && s.end) productionHoursByEmployee[s.employee] = (productionHoursByEmployee[s.employee] || 0) + (new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60;
+      if (s.start && s.end) productionHoursByEmployee[s.employee] = (productionHoursByEmployee[s.employee] || 0) + shiftTotalHours(s);
     });
     const combinedNames = Array.from(new Set([...mechanicGroups, ...filteredProduction.map((s) => s.employee)])).sort((a, b) => a.localeCompare(b));
     const combinedByPerson = {};
@@ -24929,7 +25070,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         productionWeekByPerson[s.employee] = { hours: 0, extraHours: 0, trees: 0, spruce: 0, aspen: 0, loadCount: 0, topPileCount: 0 };
       }
       const p = productionWeekByPerson[s.employee];
-      p.hours += (new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60;
+      p.hours += shiftTotalHours(s);
       p.extraHours += (s.extraTasks || []).reduce((sum, t) => sum + (parseFloat(t.hours) || 0), 0);
       p.trees += parseFloat(s.trees) || 0;
       p.spruce += parseFloat(s.spruce) || 0;
@@ -30869,7 +31010,7 @@ function WeekReviewTable({ entries, productionEntries, printMode }) {
     clockOut: s.end,
     breakLabel: '—',
     workedThruBreak: '—',
-    paidHours: s.end ? Math.max(0, (new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60) : 0,
+    paidHours: s.end ? shiftTotalHours(s) : 0,
     signed: !!s.signature,
     detail: '🌲 ' + (s.machine + (s.block ? ` — Block ${s.block}` : '')) + (() => {
       const downtimeHours = (s.downtimeLog || []).reduce((sum, d) => sum + (d.start && d.end ? (new Date(d.end) - new Date(d.start)) / 1000 / 60 / 60 : 0), 0);
@@ -31055,7 +31196,7 @@ function PrintableTimesheetEntry({ entry }) {
 function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours }) {
   const [showSignature, setShowSignature] = useState(false);
   const [showRawData, setShowRawData] = useState(false);
-  const hours = shift.start && shift.end ? (new Date(shift.end) - new Date(shift.start)) / 1000 / 60 / 60 : null;
+  const hours = shift.start && shift.end ? shiftTotalHours(shift) : null;
   // Falls back to the start date so a still-open shift (no end yet) gets a
   // real date header instead of a blank one.
   const dateLabel = fmtDate(shift.start || shift.end);

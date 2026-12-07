@@ -94,7 +94,9 @@ async function sendEmail({ to, subject, text, attachments }) {
 function shiftPaidHours(s) {
   if (!s || !s.start || !s.end) return 0;
   const raw = Math.max(0, (new Date(s.end) - new Date(s.start)) / 1000 / 60 / 60);
-  return Math.round(raw * 2) / 2;
+  // Banked hours moved onto this sheet (WT1 15-hour cap) count as paid hours too.
+  const banked = ((s.bankedIn) || []).reduce((a, b) => a + (parseFloat(b && b.hours) || 0), 0);
+  return Math.round(raw * 2) / 2 + banked;
 }
 
 // Cooks are paid a day rate: their timesheet entry has dayType (half /
