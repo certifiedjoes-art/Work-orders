@@ -420,6 +420,160 @@ function extraTaskBillingCsv(productionShifts, startStr, endStr) {
   return toCsvRows(rows);
 }
 
+// ---- Printable timesheets for the billing email ---------------------------
+// One PDF per employee who had extra billable hours: ONLY the days that had
+// extra hours, one timesheet per person per day (all that day's stretches
+// together), laid out like the app's print view, two per page (half-page
+// each, dashed cut line between). A day with too many stretches to fit in
+// half a page takes a full page instead.
+function fmtHrsMin(h) {
+  const m = Math.round(h * 60);
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+function fmtLongDate(ymd) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d, 12)).toLocaleDateString('en-CA', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+function billingDayCards(productionShifts, startStr, endStr) {
+  const byPerson = {};
+  Object.values(productionShifts || {}).forEach((s) => {
+    if (!s || !s.end || !s.employee) return;
+    const d = shiftEndDate(s);
+    if (d < startStr || d > endStr) return;
+    const key = s.employee + '|' + d;
+    if (!byPerson[key]) byPerson[key] = { name: s.employee, date: d, shifts: [] };
+    byPerson[key].shifts.push(s);
+  });
+  const out = {};
+  Object.values(byPerson).forEach((day) => {
+    const hasExtra = day.shifts.some((s) => (s.extraTasks || []).some((t) => (parseFloat(t.hours) || 0) > 0));
+    if (!hasExtra) return;
+    day.shifts.sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
+    (out[day.name] = out[day.name] || []).push(day);
+  });
+  Object.values(out).forEach((list) => list.sort((a, b) => a.date.localeCompare(b.date)));
+  return out;
+}
+
+function renderTimesheetPdf(PDFDocument, name, days, unitTypesMap) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'LETTER', margin: 0, autoFirstPage: true });
+    const chunks = [];
+    doc.on('data', (c) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+    const PW = 612, PH = 792, X = 50, RIGHT = PW - 50, W = RIGHT - X, HALF = PH / 2;
+    const GREY = '#555555', INK = '#1B1F19';
+
+    // Draws one day card with its top at `top`. dry=true only measures (returns height used).
+    const card = (day, top, dry) => {
+      let y = top + 22;
+      const txt = (t, x, opts) => {
+        const o = Object.assign({ width: W - (x - X) }, opts || {});
+        const h = doc.heightOfString(String(t), o);
+        if (!dry) doc.text(String(t), x, y, o);
+        return h;
+      };
+      const stretches = day.shifts;
+      const units = [...new Set(stretches.map((s) => s.machine).filter(Boolean))].join(' / ');
+      const totalH = stretches.reduce((a, s) => a + shiftPaidHours(s), 0);
+      const first = stretches[0], last = stretches[stretches.length - 1];
+      if (!dry) {
+        doc.font('Helvetica-Bold').fontSize(14).fillColor(INK).text(name, X, y, { width: 300, lineBreak: false });
+        doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`${fmtLongDate(day.date)} · `, X, y + 17, { continued: true, lineBreak: false });
+        doc.font('Helvetica-Bold').fillColor(INK).text(`Unit ${units || '—'}`, { lineBreak: false });
+        doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`${fmtT(first.start)} – ${fmtT(last.end)}`, X, y, { width: W, align: 'right', lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text(fmtHrsMin(totalH), X, y + 14, { width: W, align: 'right', lineBreak: false });
+      }
+      y += 40;
+      const row = (label, value, bold) => {
+        if (!dry) doc.font('Helvetica').fontSize(9.5).fillColor(GREY).text(label, X, y, { width: 95, lineBreak: false });
+        if (!dry) doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(9.5).fillColor(INK);
+        const h = txt(value, X + 100, { fontSize: 9.5 });
+        y += Math.max(h, 12) + 2;
+      };
+      stretches.forEach((s, i) => {
+        if (stretches.length > 1) {
+          if (!dry) doc.font('Helvetica-Bold').fontSize(9).fillColor(GREY).text(`${s.machine || ''}  ${fmtT(s.start)} – ${fmtT(s.end)}`, X, y, { width: W, lineBreak: false });
+          y += 13;
+        }
+        if (s.block) row('Block', s.block);
+        if (s.startHours || s.endHours) row('Machine hours', `${s.startHours || '—'} to ${s.endHours || '—'}`);
+        const prod = productionSummary(s, unitTypesMap);
+        if (prod && prod !== '—') row('Production', prod);
+        const fuel = s.fuelLog ? Object.entries(s.fuelLog).filter(([, v]) => v && v[0]).map(([u, v]) => `${u}: ${v[0]} L`) : [];
+        if (fuel.length) row('Fuel delivered', fuel.join(', '));
+        (s.downtimeLog || []).forEach((d) => row('Downtime', `${fmtT(d.start || d.time)} – ${d.end ? fmtT(d.end) : 'ongoing'} — ${d.reason || d.note || ''}`));
+        if (s.notes) row('Notes', s.notes);
+      });
+      // Extra billable tasks for the day
+      stretches.forEach((s) => (s.extraTasks || []).forEach((t) => {
+        const hrs = parseFloat(t.hours) || 0;
+        if (hrs <= 0) return;
+        if (!dry) {
+          doc.font('Helvetica-Bold').fontSize(9.5).fillColor(INK).text('Extra billable', X, y, { width: 95, lineBreak: false });
+          doc.font('Helvetica').text(t.desc || '', X + 100, y, { width: W - 160, lineBreak: false });
+          doc.text(`${hrs.toFixed(2)} h`, X, y, { width: W, align: 'right', lineBreak: false });
+        }
+        y += 14;
+      }));
+      // Signature (last stretch that has one)
+      y += 6;
+      const sigShift = [...stretches].reverse().find((s) => s.signature);
+      if (!dry) {
+        doc.font('Helvetica').fontSize(9).fillColor(GREY).text('Signature:', X, y, { width: 60, lineBreak: false });
+        if (sigShift) {
+          try {
+            const m = /^data:image\/(png|jpeg|jpg);base64,(.+)$/.exec(sigShift.signature);
+            if (m) doc.image(Buffer.from(m[2], 'base64'), X + 60, y - 4, { fit: [160, 36] });
+          } catch (e) { /* unreadable signature image: leave blank */ }
+        } else {
+          doc.fillColor(GREY).text('Not signed', X + 60, y, { lineBreak: false });
+        }
+      }
+      y += 36;
+      return y - top;
+    };
+
+    let used = 0; // on the current page: 0 = empty, 1 = top half used, 2 = full
+    days.forEach((day) => {
+      const full = card(day, 0, true) > HALF - 14;
+      if (full) {
+        if (used > 0) doc.addPage();
+        card(day, 0, false);
+        used = 2;
+        return;
+      }
+      if (used === 2) { doc.addPage(); used = 0; }
+      if (used === 0) {
+        card(day, 0, false);
+        used = 1;
+      } else {
+        doc.save().dash(3, { space: 3 }).moveTo(40, HALF).lineTo(PW - 40, HALF).strokeColor('#999999').stroke().undash().restore();
+        card(day, HALF, false);
+        used = 2;
+      }
+    });
+    doc.end();
+  });
+}
+
+// CSV summary + one printable PDF per employee that had extra billable hours.
+async function buildBillingAttachments(productionShifts, unitTypesMap, startStr, endStr) {
+  const csv = extraTaskBillingCsv(productionShifts, startStr, endStr);
+  const attachments = [{ filename: `extra-task-billing-${startStr}.csv`, content: csvBuffer(csv).toString('base64') }];
+  const cards = billingDayCards(productionShifts, startStr, endStr);
+  const names = Object.keys(cards).sort((a, b) => a.localeCompare(b));
+  if (names.length) {
+    const PDFDocument = require('pdfkit');
+    for (const n of names) {
+      const buf = await renderTimesheetPdf(PDFDocument, n, cards[n], unitTypesMap);
+      attachments.push({ filename: `timesheets-${n.replace(/[^A-Za-z0-9]+/g, '-')}-${startStr}.pdf`, content: buf.toString('base64') });
+    }
+  }
+  return { attachments, people: names.length };
+}
+
 // Same slug rule the app uses for unit names in unitTypes (Firebase-illegal
 // characters only — NOT the same slugify() used for mechanic emails above,
 // which lowercases and strips spaces). Needed to look up a machine's type
@@ -1287,21 +1441,22 @@ exports.weeklyBackupAndEmail = async (req, res) => {
           return;
         }
         const dbRef = admin.database();
-        const [psSnap, setSnap] = await Promise.all([
+        const [psSnap, setSnap, utSnap] = await Promise.all([
           dbRef.ref('productionShiftRecords').once('value'),
           dbRef.ref('productionTimesheetSettings').once('value'),
+          dbRef.ref('unitTypes').once('value'),
         ]);
         const billingEmail = (setSnap.val() || {}).billingEmail;
         if (!billingEmail) {
           res.status(400).json({ error: 'No billing email saved yet' });
           return;
         }
-        const csv = extraTaskBillingCsv(psSnap.val(), body.startStr, body.endStr);
+        const built = await buildBillingAttachments(psSnap.val(), utSnap.val(), body.startStr, body.endStr);
         await sendEmail({
           to: [billingEmail],
           subject: `Harder Contracting — Extra-Task Billing (${body.startStr} to ${body.endStr})`,
-          text: `Attached: extra/billable tasks logged for ${body.startStr} to ${body.endStr}, grouped by employee with a subtotal for each.`,
-          attachments: [{ filename: `extra-task-billing-${body.startStr}.csv`, content: csvBuffer(csv).toString('base64') }],
+          text: `Attached: extra/billable tasks logged for ${body.startStr} to ${body.endStr}, grouped by employee with a subtotal for each, plus a printable timesheet PDF for each of the ${built.people} employee(s) with extra billable hours (those days only).`,
+          attachments: built.attachments,
         });
         res.status(200).json({ ok: true, to: billingEmail });
       } catch (err) {
@@ -1950,13 +2105,12 @@ if (body.mode === 'samsaraStats') {
         res.status(200).send('No billing email configured in the app yet — skipped this run.');
         return;
       }
-      const csv = extraTaskBillingCsv(fullData.productionShiftRecords, period.startStr, period.endStr);
-      const csvBase64 = csvBuffer(csv).toString('base64');
+      const built = await buildBillingAttachments(fullData.productionShiftRecords, fullData.unitTypes, period.startStr, period.endStr);
       await sendEmail({
         to: [billingEmail],
         subject: `Harder Contracting — Extra-Task Billing (${period.startStr} to ${period.endStr})`,
-        text: `Attached: extra/billable tasks logged for ${period.startStr} to ${period.endStr}, grouped by employee with a subtotal for each.`,
-        attachments: [{ filename: `extra-task-billing-${period.startStr}.csv`, content: csvBase64 }],
+        text: `Attached: extra/billable tasks logged for ${period.startStr} to ${period.endStr}, grouped by employee with a subtotal for each, plus a printable timesheet PDF for each of the ${built.people} employee(s) with extra billable hours (those days only).`,
+        attachments: built.attachments,
       });
       res.status(200).send('Extra-task billing summary sent successfully.');
       return;
