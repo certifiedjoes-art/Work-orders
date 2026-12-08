@@ -6737,8 +6737,8 @@ const APPROVALS_START_DATE = '2026-10-01';
 function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, tsApprovals, logApprovals, unitTypes, showMissingNumbers) {
   const today = localDateStr();
   const out = [];
-  (timesheets || []).forEach((e) => { if (e.clockOut && e.date && e.date >= APPROVALS_START_DATE) out.push({ id: e.id, kind: 'ts', person: e.mechanic, date: e.date, raw: e }); });
-  (productionShifts || []).forEach((sh) => { if (sh.end && sh.start && localDateFromIso(sh.start) >= APPROVALS_START_DATE) out.push({ id: sh.id, kind: 'prod', person: sh.employee, date: localDateFromIso(sh.start), raw: sh }); });
+  (timesheets || []).forEach((e) => { if (e.mechanic && e.clockOut && e.date && e.date >= APPROVALS_START_DATE) out.push({ id: e.id, kind: 'ts', person: e.mechanic, date: e.date, raw: e }); });
+  (productionShifts || []).forEach((sh) => { if (sh.employee && sh.end && sh.start && localDateFromIso(sh.start) >= APPROVALS_START_DATE) out.push({ id: sh.id, kind: 'prod', person: sh.employee, date: localDateFromIso(sh.start), raw: sh }); });
   (driverLogs || []).forEach((l) => {
     if (!l.start) return;
     const date = l.start.slice(0, 10);
@@ -7830,7 +7830,7 @@ async function saveProductionShiftRecord(shift) {
   await firebase.database().ref('productionShiftRecords/' + shift.id).set(stripUndefined(shift));
 }
 async function patchProductionShiftRecord(shiftId, patch) {
-  await firebase.database().ref('productionShiftRecords/' + shiftId).update(stripUndefined(patch));
+  await updateIfExists('productionShiftRecords/' + shiftId, patch);
 }
 async function deleteProductionShiftRecord(shiftId) {
   await firebase.database().ref('productionShiftRecords/' + shiftId).remove();
@@ -7844,7 +7844,7 @@ async function saveDriverLogRecord(log) {
   await firebase.database().ref('driverLogRecords/' + log.id).set(stripUndefined(log));
 }
 async function patchDriverLogRecord(logId, patch) {
-  await firebase.database().ref('driverLogRecords/' + logId).update(stripUndefined(patch));
+  await updateIfExists('driverLogRecords/' + logId, patch);
 }
 async function deleteDriverLogRecord(logId) {
   await firebase.database().ref('driverLogRecords/' + logId).remove();
@@ -8198,11 +8198,19 @@ async function saveTimesheets(timesheets) {
 // out. Nothing in the app reads from timesheetEntries yet; these
 // functions exist so a verified migration can run safely before any
 // live behavior actually switches over.
+// An edit to a record that no longer exists must do nothing — a bare update() would
+// quietly re-create it as a stub holding only the edited fields (no name, no machine).
+async function updateIfExists(path, patch) {
+  const ref = firebase.database().ref(path);
+  const snap = await ref.once('value');
+  if (!snap.exists()) return;
+  await ref.update(stripUndefined(patch));
+}
 async function saveTimesheetEntryRecord(entry) {
   await firebase.database().ref('timesheetEntries/' + entry.id).set(stripUndefined(entry));
 }
 async function patchTimesheetEntryRecord(entryId, patch) {
-  await firebase.database().ref('timesheetEntries/' + entryId).update(stripUndefined(patch));
+  await updateIfExists('timesheetEntries/' + entryId, patch);
 }
 async function deleteTimesheetEntryRecord(entryId) {
   await firebase.database().ref('timesheetEntries/' + entryId).remove();
