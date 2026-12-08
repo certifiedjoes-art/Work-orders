@@ -6455,6 +6455,7 @@ function approvalItemWarning(it) {
   return '';
 }
 let MECHANIC_CREW = [];
+let MATRIX_HEADERS_LIVE = null; // current training-matrix header list (set by the app each render)
 function nextDateStr(dateStr) {
   const d = new Date(dateStr + 'T12:00:00');
   d.setDate(d.getDate() + 1);
@@ -6889,6 +6890,203 @@ function YNField({ label, value, onChange, readOnly }) {
 // (construction standard, manufacture date, retest info) from that unit's
 // most recent prior entry, since those rarely change month to month; the
 // actual monthly checks always start blank.
+
+// ---- Equipment / Vehicles / Camp tabs ----
+// Vehicles = unit numbers starting with V; Camp = the separate camp list; everything else is equipment.
+// Camp data (camp units, camp fuel tanks, training-matrix headers) lives inside the existing
+// fuelTankExtraUnits list as special "!…" entries, so no new database path is needed.
+const META_CAMP_UNITS = '!campunits:';
+const META_CAMP_TANKS = '!camptanks:';
+const META_MATRIX_HEADERS = '!mhdrs:';
+function readMetaList(list, prefix) {
+  const hit = (list || []).find((u) => typeof u === 'string' && u.startsWith(prefix));
+  if (!hit) return null;
+  try { const v = JSON.parse(hit.slice(prefix.length)); return Array.isArray(v) ? v : null; } catch (e) { return null; }
+}
+function writeMetaList(list, prefix, value) {
+  return [...(list || []).filter((u) => !(typeof u === 'string' && u.startsWith(prefix))), prefix + JSON.stringify(value)];
+}
+const CAMP_TANK_SEED = [
+  { name: 'Pump 1', fuelType: 'Diesel', size: '14,000', standard: '', manufactured: '', comments: 'Supplied by Platinum Fuels.' },
+  { name: 'Pump 2', fuelType: 'Gas', size: '11,000', standard: '', manufactured: '', comments: 'Supplied by Platinum Fuels.' },
+  { name: 'Pump 3', fuelType: 'Diesel', size: '50,000', standard: 'ULC-601-07', manufactured: '2011', comments: 'Supplied by Platinum Fuels.' },
+];
+const campTankKey = (name) => 'Camp: ' + name;
+function unitKindOf(unit, campUnits) {
+  if ((campUnits || []).includes(unit)) return 'camp';
+  return /^v/i.test(String(unit || '').trim()) ? 'vehicle' : 'equipment';
+}
+const UNIT_KIND_TABS = [{ key: 'equipment', label: 'Equipment' }, { key: 'vehicle', label: 'Vehicles' }, { key: 'camp', label: 'Camp' }];
+function UnitKindTabs({ value, onChange }) {
+  return (
+    <div className="flex gap-1 mb-4 p-1 rounded-lg" style={{ background: COLORS.surfaceRaised }}>
+      {UNIT_KIND_TABS.map((t) => (
+        <button
+          key={t.key}
+          type="button"
+          onClick={() => onChange(t.key)}
+          className="flex-1 text-xs font-bold py-2 rounded-md"
+          style={value === t.key ? { background: COLORS.accent, color: COLORS.bg } : { background: 'transparent', color: COLORS.inkDim }}
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+function CampUnitsManager({ campUnits, canEdit, onChange }) {
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState('');
+  return (
+    <div className="rounded-lg p-3 mb-4" style={{ border: `1px solid ${COLORS.line}` }}>
+      <p className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: COLORS.inkDim }}>Camp units</p>
+      {campUnits.length === 0 && <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>No camp units yet.</p>}
+      <div className="flex flex-wrap gap-2 mb-2">
+        {campUnits.map((u) => (
+          <span key={u} className="text-xs font-semibold px-3 py-1.5 rounded-full" style={{ border: `1px solid ${COLORS.accent}` }}>
+            {u}{canEdit && <button type="button" onClick={() => { if (confirm(`Remove camp unit ${u}? Its past inspections stay on file.`)) onChange(campUnits.filter((x) => x !== u)); }} className="ml-2" style={{ color: '#E07A5F' }} aria-label={'Remove ' + u}>✕</button>}
+          </span>
+        ))}
+      </div>
+      {canEdit && (adding ? (
+        <div className="flex gap-2">
+          <input type="text" placeholder="Camp unit number / name" value={name} onChange={(e) => setName(e.target.value)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={{ background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+          <Btn onClick={() => { const t = name.trim(); if (t && !campUnits.includes(t)) onChange([...campUnits, t]); setName(''); setAdding(false); }} disabled={!name.trim()}>Add</Btn>
+          <Btn variant="ghost" onClick={() => { setAdding(false); setName(''); }}>Cancel</Btn>
+        </div>
+      ) : (
+        <button type="button" onClick={() => setAdding(true)} className="text-xs font-semibold px-3 py-2 rounded-lg" style={{ background: COLORS.surface, color: COLORS.accent, border: `1px solid ${COLORS.accent}` }}>+ Add camp unit</button>
+      ))}
+    </div>
+  );
+}
+// Camp ledger tab: one row per stationary camp tank, filled in monthly.
+function CampTankSection({ tanks, month, records, canEdit, dueKeys, onOpen, onChangeTanks }) {
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState({ name: '', fuelType: 'Diesel', size: '' });
+  const inputStyle = { background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  return (
+    <div className="mb-4">
+      <p className="font-display text-sm font-bold uppercase tracking-wide mb-1" style={{ color: COLORS.accent }}>Camp Stationary Fuel Tanks</p>
+      <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Diesel / Gasoline / Propane</p>
+      <div className="space-y-2 mb-3">
+        {tanks.map((t) => {
+          const key = campTankKey(t.name);
+          const rec = records.find((r) => r.type === 'fuelTank' && r.unit === key && r.month === month);
+          const due = dueKeys.includes(key);
+          return (
+            <div key={t.name} className="flex items-stretch gap-2">
+              <button onClick={() => onOpen(t.name)} className="flex-1 flex items-center justify-between gap-3 rounded-lg px-3 py-3 text-left" style={{ background: COLORS.surfaceRaised }}>
+                <span className="text-sm font-semibold">{t.name}<span className="text-xs font-normal" style={{ color: COLORS.inkDim }}> · {t.fuelType}{t.size ? ` · ${t.size} L` : ''}</span></span>
+                <span className="text-xs font-bold" style={{ color: rec ? COLORS.accent : due ? '#E07A5F' : COLORS.inkDim }}>{rec ? 'Filled' : due ? 'Due soon' : 'Not filled'}</span>
+              </button>
+              {canEdit && <button onClick={() => { if (confirm(`Take ${t.name} off the camp ledger? Its past records stay on file.`)) onChangeTanks(tanks.filter((x) => x.name !== t.name)); }} className="px-2 text-sm" style={{ color: COLORS.inkDim }} aria-label={'Remove ' + t.name}>✕</button>}
+            </div>
+          );
+        })}
+        {tanks.length === 0 && <p className="text-xs" style={{ color: COLORS.inkDim }}>No camp tanks yet.</p>}
+      </div>
+      {canEdit && (adding ? (
+        <div className="space-y-2">
+          <input type="text" placeholder="Tank # (e.g. Pump 4)" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+          <div className="flex gap-2">
+            <select value={draft.fuelType} onChange={(e) => setDraft({ ...draft, fuelType: e.target.value })} className="px-3 py-2 rounded-lg text-sm" style={inputStyle}>
+              {['Diesel', 'Gas', 'Propane'].map((f) => <option key={f} value={f}>{f}</option>)}
+            </select>
+            <input type="text" placeholder="Size (L)" value={draft.size} onChange={(e) => setDraft({ ...draft, size: e.target.value })} className="flex-1 px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+          </div>
+          <div className="flex gap-2">
+            <Btn onClick={() => { const n = draft.name.trim(); if (n && !tanks.some((x) => x.name.toLowerCase() === n.toLowerCase())) onChangeTanks([...tanks, { name: n, fuelType: draft.fuelType, size: draft.size.trim(), standard: '', manufactured: '', comments: '' }]); setDraft({ name: '', fuelType: 'Diesel', size: '' }); setAdding(false); }} disabled={!draft.name.trim()}>Add tank</Btn>
+            <Btn variant="ghost" onClick={() => setAdding(false)}>Cancel</Btn>
+          </div>
+        </div>
+      ) : (
+        <button onClick={() => setAdding(true)} className="text-xs font-semibold px-3 py-2 rounded-lg" style={{ background: COLORS.surface, color: COLORS.accent, border: `1px solid ${COLORS.accent}` }}>+ Add Tank</button>
+      ))}
+    </div>
+  );
+}
+// The camp tank form: laid out like the paper camp ledger.
+function CampTankForm({ unit, month, priorRecord, existingRecord, defaultInitials, submitting, onCancel, onSubmit, tankDefaults }) {
+  const base = existingRecord || {};
+  const src = existingRecord || priorRecord || {};
+  const d = tankDefaults || {};
+  const inputStyle = { background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  const [fuelType, setFuelType] = useState(src.fuelType || d.fuelType || 'Diesel');
+  const [size, setSize] = useState(src.size || d.size || '');
+  const [standard, setStandard] = useState(src.standard != null ? src.standard : (d.standard || ''));
+  const [manufactured, setManufactured] = useState(src.manufactured != null ? src.manufactured : (d.manufactured || ''));
+  const [condition, setCondition] = useState(base.condition || '');
+  const [collision, setCollision] = useState(base.collision || '');
+  const [extinguisher, setExtinguisher] = useState(base.extinguisher || '');
+  const [whitePads, setWhitePads] = useState(base.whitePads || src.whitePads || '');
+  const [greyPads, setGreyPads] = useState(base.greyPads || src.greyPads || '');
+  const [dateOfInspection, setDateOfInspection] = useState(base.dateOfInspection || new Date().toISOString().slice(0, 10));
+  const [initials, setInitials] = useState(base.inspectorInitials || defaultInitials || '');
+  const [comments, setComments] = useState(base.comments != null ? base.comments : (src.comments != null ? src.comments : (d.comments || '')));
+  const canSubmit = condition && collision && extinguisher && whitePads.trim() && greyPads.trim() && initials.trim() && !submitting;
+  const Field = ({ label, children }) => (<div className="mb-3"><label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>{label}</label>{children}</div>);
+  return (
+    <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+      <p className="font-display text-lg font-bold mb-1">{String(unit).replace(/^Camp: /, '')}</p>
+      <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Camp stationary fuel tank · {month}</p>
+      <div className="grid grid-cols-2 gap-2 mb-3">
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Fuel type</label>
+          <select value={fuelType} onChange={(e) => setFuelType(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle}>
+            {['Diesel', 'Gas', 'Propane'].map((f) => <option key={f} value={f}>{f}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Size / Volume (L)</label>
+          <input type="text" value={size} onChange={(e) => setSize(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Tank construction standard</label>
+          <input type="text" value={standard} onChange={(e) => setStandard(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Date of manufacture</label>
+          <input type="text" value={manufactured} onChange={(e) => setManufactured(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+      </div>
+      <div className="flex items-center justify-between gap-3 py-1.5">
+        <span className="text-sm flex-1">Condition</span>
+        <div className="flex gap-1 flex-shrink-0">
+          {['Good', 'Fair', 'Poor'].map((opt) => (
+            <button key={opt} type="button" onClick={() => setCondition(opt)} className="text-xs font-bold px-2 py-1 rounded"
+              style={condition === opt ? { background: COLORS.accent, color: COLORS.bg } : { background: COLORS.bg, color: COLORS.inkDim, border: `1px solid ${COLORS.line}` }}>{opt}</button>
+          ))}
+        </div>
+      </div>
+      <YNField label="Collision protection (oversize log or cement berm etc.)" value={collision} onChange={setCollision} />
+      <YNField label="Fire extinguisher(s) (charged and inspected in the last year)" value={extinguisher} onChange={setExtinguisher} />
+      <div className="grid grid-cols-2 gap-2 my-3">
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Spill kit — white pads (hydrocarbons)</label>
+          <input type="text" placeholder="e.g. Yes" value={whitePads} onChange={(e) => setWhitePads(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Spill kit — grey pads (antifreeze)</label>
+          <input type="text" placeholder="e.g. Yes - 15" value={greyPads} onChange={(e) => setGreyPads(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Date of inspection</label>
+          <input type="date" value={dateOfInspection} onChange={(e) => setDateOfInspection(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+        <div>
+          <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Initials of inspector</label>
+          <input type="text" value={initials} onChange={(e) => setInitials(e.target.value)} className="w-full px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+        </div>
+      </div>
+      <textarea placeholder="Comments" value={comments} onChange={(e) => setComments(e.target.value)} rows={2} className="w-full mb-3 px-3 py-2 rounded-lg text-sm" style={inputStyle} />
+      <div className="flex gap-2">
+        <Btn onClick={() => onSubmit({ camp: true, fuelType, size: size.trim(), standard: standard.trim(), manufactured: manufactured.trim(), condition, collision, extinguisher, whitePads: whitePads.trim(), greyPads: greyPads.trim(), dateOfInspection, inspectorInitials: initials.trim(), comments: comments.trim() })} disabled={!canSubmit}>{submitting ? 'Saving…' : 'Save'}</Btn>
+        <Btn variant="ghost" onClick={onCancel} disabled={submitting}>Cancel</Btn>
+      </div>
+    </div>
+  );
+}
 function FuelTankUnitForm({ unit, month, priorRecord, existingRecord, defaultInitials, submitting, onCancel, onSubmit }) {
   const base = existingRecord || {};
   const staticSource = existingRecord || priorRecord || {};
@@ -12635,6 +12833,23 @@ function inspectionPdfSection(record, orders) {
       notes: record.comments ? ['Comments: ' + record.comments] : [], footer: reviewed('Follow-up'), signature: record.signature,
     };
   }
+  if (record.camp) {
+    const yn = (v) => v || '-';
+    const rowsCamp = [
+      { label: 'Fuel type / size', status: '-', note: [record.fuelType, record.size && (record.size + ' L')].filter(Boolean).join(' - ') },
+      { label: 'Tank construction standard', status: '-', note: record.standard || '' },
+      { label: 'Date of manufacture', status: '-', note: record.manufactured || '' },
+      { label: 'Condition', status: yn(record.condition), note: '', flag: record.condition === 'Poor' },
+      { label: 'Collision protection', status: yn(record.collision), note: '', flag: record.collision === 'N' },
+      { label: 'Fire extinguisher(s)', status: yn(record.extinguisher), note: '', flag: record.extinguisher === 'N' },
+      { label: 'Spill kit - white pads (hydrocarbons)', status: '-', note: record.whitePads || '' },
+      { label: 'Spill kit - grey pads (antifreeze)', status: '-', note: record.greyPads || '' },
+    ];
+    return {
+      title: `Camp Fuel Tank Ledger - ${String(record.unit || '').replace(/^Camp: /, '')}`, subtitle: `${record.month || ''} - Inspected ${record.dateOfInspection || ''} - Initials ${record.inspectorInitials || ''}`,
+      rows: rowsCamp, notes: record.comments ? ['Comments: ' + record.comments] : [], footer: '', signature: null,
+    };
+  }
   // fuel tank ledger entry
   const rows = [{ label: 'Slip Tank', status: record.slipTank || '-', note: record.slipTank === 'Y' ? [record.slipTankSize, record.constructionStandard, record.dateOfManufacture && ('Mfd ' + record.dateOfManufacture), record.dateOf5YearRetest && ('Retest ' + record.dateOf5YearRetest), record.transportCanadaRetestNum && ('TC# ' + record.transportCanadaRetestNum)].filter(Boolean).join(' | ') : '', flag: false }]
     .concat(FUEL_TANK_YN_FIELDS.map((f) => ({ label: f.label, status: record[f.key] || '-', note: '', flag: record[f.key] === 'N' })));
@@ -13934,8 +14149,9 @@ function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete,
   const inputStyle = { background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
   const [name, setName] = useState((initial && initial.name) || '');
   const [role, setRole] = useState((initial && initial.role) || '');
-  const [category, setCategory] = useState((initial && initial.category) || TRAINING_MATRIX_CATEGORIES[0]);
-  const [customCategory, setCustomCategory] = useState(!!(initial && initial.category && !TRAINING_MATRIX_CATEGORIES.includes(initial.category)));
+  const matrixCats = MATRIX_HEADERS_LIVE || TRAINING_MATRIX_CATEGORIES;
+  const [category, setCategory] = useState((initial && initial.category) || matrixCats[0]);
+  const [customCategory, setCustomCategory] = useState(!!(initial && initial.category && !matrixCats.includes(initial.category)));
   const [notes, setNotes] = useState((initial && initial.notes) || '');
   const [values, setValues] = useState(() => {
     const v = {};
@@ -13966,7 +14182,7 @@ function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete,
       {customCategory ? (
         <div className="flex gap-2 mb-3">
           <input type="text" placeholder="Category" value={category} onChange={(e) => setCategory(e.target.value)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={inputStyle} />
-          <button type="button" onClick={() => { setCustomCategory(false); setCategory(TRAINING_MATRIX_CATEGORIES[0]); }} className="text-xs" style={{ color: COLORS.inkDim }}>Pick from list</button>
+          <button type="button" onClick={() => { setCustomCategory(false); setCategory(matrixCats[0]); }} className="text-xs" style={{ color: COLORS.inkDim }}>Pick from list</button>
         </div>
       ) : (
         <select
@@ -13975,7 +14191,7 @@ function TrainingPersonForm({ initial, submitting, onCancel, onSubmit, onDelete,
           className="w-full mb-3 px-3 py-2 rounded-lg text-sm"
           style={inputStyle}
         >
-          {TRAINING_MATRIX_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+          {matrixCats.map((c) => <option key={c} value={c}>{c}</option>)}
           <option value="__other__">Other…</option>
         </select>
       )}
@@ -16513,7 +16729,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // Units taken off the ledger are stored as "!hide:<unit>" entries in the
   // same fuelTankExtraUnits list (no new Firebase path needed).
   const fuelTankHiddenUnits = fuelTankExtraUnits.filter((u) => typeof u === 'string' && u.startsWith('!hide:')).map((u) => u.slice(6));
-  const fuelTankRealExtraUnits = fuelTankExtraUnits.filter((u) => !(typeof u === 'string' && u.startsWith('!hide:')));
+  const fuelTankRealExtraUnits = fuelTankExtraUnits.filter((u) => !(typeof u === 'string' && u.startsWith('!')));
+  const campUnits = readMetaList(fuelTankExtraUnits, META_CAMP_UNITS) || [];
+  const campTanks = readMetaList(fuelTankExtraUnits, META_CAMP_TANKS) || CAMP_TANK_SEED;
+  const campTankKeys = campTanks.map((t) => campTankKey(t.name));
+  const matrixHeaders = readMetaList(fuelTankExtraUnits, META_MATRIX_HEADERS) || TRAINING_MATRIX_CATEGORIES;
+  MATRIX_HEADERS_LIVE = matrixHeaders;
+  const [unitTabs, setUnitTabs] = useState({ vehicle: 'vehicle', equipment: 'equipment', fuelTank: 'vehicle' });
+  const setUnitTab = (type, tab) => setUnitTabs((prev) => ({ ...prev, [type]: tab }));
+  const saveMetaEntry = async (prefix, value) => {
+    const next = writeMetaList(fuelTankExtraUnits, prefix, value);
+    setFuelTankExtraUnits(next);
+    cacheSet('fuelTankExtraUnits', next);
+    await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
   const fuelTankLedgerUnits = [
     ...units.filter((u) => { const t = unitTypes[slugForUnit(u)]; return t === 'truck' || t === 'pickup'; }),
     ...fuelTankRealExtraUnits,
@@ -16532,7 +16761,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // reads from this just naturally goes quiet — nothing else to gate.
   const subUnitKey = (company, unit) => `${company}: ${unit}`;
   const fuelTankSubUnitKeys = fuelTankSubcontractors.flatMap((c) => (c.units || []).map((u) => subUnitKey(c.name, u)));
-  const fuelTankDueSoonUnits = fuelTankRemindersPaused ? [] : [...fuelTankLedgerUnits, ...fuelTankSubUnitKeys].filter((u) => {
+  const fuelTankDueSoonUnits = fuelTankRemindersPaused ? [] : [...fuelTankLedgerUnits, ...fuelTankSubUnitKeys, ...campTankKeys].filter((u) => {
     const records = safetyInspections.filter((r) => r.type === 'fuelTank' && r.unit === u);
     if (records.length === 0) return true;
     const latest = records.reduce((a, b) => ((a.dateOfInspection || '') > (b.dateOfInspection || '') ? a : b));
@@ -19662,7 +19891,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         matrixSuppressClickRef.current = true;
         setTimeout(() => { matrixSuppressClickRef.current = false; }, 400);
         const person = trainingMatrix.find((x) => x.id === d.id);
-        if (cat && person && (person.category || TRAINING_MATRIX_CATEGORIES[0]) !== cat) {
+        if (cat && person && (person.category || matrixHeaders[0]) !== cat) {
           await saveTrainingPerson({ ...person, category: cat });
         }
       }
@@ -29132,6 +29361,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     >
                       + Add Person
                     </button>
+                    <button
+                      onClick={() => {
+                        const name = (window.prompt('New header name (e.g. Fallers):') || '').trim();
+                        if (!name) return;
+                        if (matrixHeaders.some((h) => h.toLowerCase() === name.toLowerCase())) { alert('That header already exists.'); return; }
+                        saveMetaEntry(META_MATRIX_HEADERS, [...matrixHeaders, name]);
+                      }}
+                      className="text-xs font-semibold px-3 py-2 rounded-lg"
+                      style={{ background: COLORS.surface, color: COLORS.accent, border: `1px solid ${COLORS.accent}` }}
+                    >
+                      + Add Header
+                    </button>
                     {trainingMatrix.length === 0 && (
                       <button
                         disabled={importingTrainingMatrix}
@@ -29159,9 +29400,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                       {matrixDrag.name}
                     </div>
                   )}
-                  {[...TRAINING_MATRIX_CATEGORIES, ...new Set(trainingMatrix.map((p) => p.category).filter((c) => c && !TRAINING_MATRIX_CATEGORIES.includes(c)))].map((cat) => {
-                    const people = trainingMatrix.filter((p) => (p.category || TRAINING_MATRIX_CATEGORIES[0]) === cat);
-                    if (people.length === 0 && !matrixDrag) return null;
+                  {[...matrixHeaders, ...new Set(trainingMatrix.map((p) => p.category).filter((c) => c && !matrixHeaders.includes(c)))].map((cat, catIdx, catList) => {
+                    const people = trainingMatrix.filter((p) => (p.category || matrixHeaders[0]) === cat);
+                    const canEditHeaders = isAdmin || isSafety;
+                    if (people.length === 0 && !matrixDrag && !canEditHeaders) return null;
                     const dropHere = matrixDrag && matrixDrag.overCat === cat;
                     return (
                       <div
@@ -29170,8 +29412,27 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         className="mb-4 rounded-lg"
                         style={dropHere ? { outline: `2px dashed ${COLORS.accent}`, outlineOffset: 4, background: `${COLORS.accent}1A` } : (matrixDrag ? { outline: `1px dashed ${COLORS.line}`, outlineOffset: 4 } : undefined)}
                       >
-                        <p className="font-display text-sm font-bold uppercase tracking-wide mb-2" style={{ color: COLORS.accent }}>{cat}</p>
-                        {people.length === 0 && <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>Drop here</p>}
+                        <div className="flex items-center gap-2 mb-2">
+                          <p className="font-display text-sm font-bold uppercase tracking-wide flex-1" style={{ color: COLORS.accent }}>{cat}</p>
+                          {canEditHeaders && !matrixDrag && (
+                            <React.Fragment>
+                              <button type="button" aria-label="Move header up" disabled={catIdx === 0} onClick={() => { const l = [...catList]; [l[catIdx - 1], l[catIdx]] = [l[catIdx], l[catIdx - 1]]; saveMetaEntry(META_MATRIX_HEADERS, l); }} className="text-xs px-1" style={{ color: COLORS.inkDim, opacity: catIdx === 0 ? 0.3 : 1 }}>▲</button>
+                              <button type="button" aria-label="Move header down" disabled={catIdx === catList.length - 1} onClick={() => { const l = [...catList]; [l[catIdx + 1], l[catIdx]] = [l[catIdx], l[catIdx + 1]]; saveMetaEntry(META_MATRIX_HEADERS, l); }} className="text-xs px-1" style={{ color: COLORS.inkDim, opacity: catIdx === catList.length - 1 ? 0.3 : 1 }}>▼</button>
+                              <button type="button" aria-label="Rename header" onClick={async () => {
+                                const nn = (window.prompt('Rename header:', cat) || '').trim();
+                                if (!nn || nn === cat) return;
+                                if (catList.some((h) => h.toLowerCase() === nn.toLowerCase())) { alert('That header already exists.'); return; }
+                                await saveMetaEntry(META_MATRIX_HEADERS, catList.map((h) => (h === cat ? nn : h)));
+                                for (const person of people) { await saveTrainingPerson({ ...person, category: nn }); }
+                              }} className="text-xs px-1" style={{ color: COLORS.inkDim }}>✏️</button>
+                              <button type="button" aria-label="Delete header" onClick={() => {
+                                if (people.length > 0) { alert('Move the people out of this header first (hold a name and drag it to another header).'); return; }
+                                if (confirm(`Delete the header "${cat}"?`)) saveMetaEntry(META_MATRIX_HEADERS, catList.filter((h) => h !== cat));
+                              }} className="text-xs px-1" style={{ color: '#E07A5F' }}>🗑️</button>
+                            </React.Fragment>
+                          )}
+                        </div>
+                        {people.length === 0 && <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>{matrixDrag ? 'Drop here' : 'No one under this header yet'}</p>}
                         <div className="space-y-2">
                           {people.map((p) => {
                             const status = trainingPersonStatus(p);
@@ -29393,7 +29654,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     />
                   ) : newVehicleInspectionOpen ? (
                     <NewVehicleInspectionForm
-                      knownUnits={[...new Set(safetyInspections.filter((r) => r.type === 'vehicle').map((r) => r.unit))].sort((a, b) => a.localeCompare(b))}
+                      knownUnits={[...new Set([...safetyInspections.filter((r) => r.type === 'vehicle').map((r) => r.unit), ...campUnits])].filter((u) => unitKindOf(u, campUnits) === unitTabs.vehicle).sort((a, b) => a.localeCompare(b))}
                       defaultInspector={currentMechanic}
                       submitting={submittingSafetyInspection}
                       onCancel={() => setNewVehicleInspectionOpen(false)}
@@ -29430,7 +29691,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         <ChecklistItemsPanel title="Vehicle" items={VEHICLE_INSPECTION_ITEMS} order={inspectionChecklistOrder.vehicle} checklistType="vehicle" />
                       )}
 
-                      {[...new Set(safetyInspections.filter((r) => r.type === 'vehicle').map((r) => r.unit))]
+                      <UnitKindTabs value={unitTabs.vehicle} onChange={(k) => setUnitTab('vehicle', k)} />
+                      {unitTabs.vehicle === 'camp' && (
+                        <CampUnitsManager campUnits={campUnits} canEdit={isAdmin || isSafety} onChange={(list) => saveMetaEntry(META_CAMP_UNITS, list)} />
+                      )}
+                      {[...new Set([...safetyInspections.filter((r) => r.type === 'vehicle').map((r) => r.unit), ...campUnits])]
+                        .filter((u) => unitKindOf(u, campUnits) === unitTabs.vehicle)
                         .sort((a, b) => a.localeCompare(b))
                         .map((unitName) => {
                           const records = safetyInspections
@@ -29475,7 +29741,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                           );
                         })}
 
-                      {safetyInspections.filter((r) => r.type === 'vehicle').length === 0 && (
+                      {safetyInspections.filter((r) => r.type === 'vehicle' && unitKindOf(r.unit, campUnits) === unitTabs.vehicle).length === 0 && unitTabs.vehicle !== 'camp' && (
                         <p className="text-sm" style={{ color: COLORS.inkDim }}>No vehicle inspections on file yet.</p>
                       )}
                     </div>
@@ -29504,12 +29770,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   ) : newEquipmentInspectionOpen ? (
                     <NewEquipmentInspectionForm
                       knownUnits={
-                        [...new Map(
-                          safetyInspections
+                        [...new Map([
+                          ...safetyInspections
                             .filter((r) => r.type === 'equipment')
                             .sort((a, b) => (a.date || '').localeCompare(b.date || ''))
-                            .map((r) => [r.unit, { unit: r.unit, machine: r.machine }])
-                        ).values()]
+                            .map((r) => [r.unit, { unit: r.unit, machine: r.machine }]),
+                          ...campUnits.map((u) => [u, { unit: u, machine: '' }]),
+                        ]).values()].filter((k) => unitKindOf(k.unit, campUnits) === unitTabs.equipment)
                       }
                       defaultInspector={currentMechanic}
                       submitting={submittingSafetyInspection}
@@ -29547,7 +29814,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         <ChecklistItemsPanel title="Equipment" items={EQUIPMENT_INSPECTION_ITEMS} order={inspectionChecklistOrder.equipment} checklistType="equipment" />
                       )}
 
-                      {[...new Set(safetyInspections.filter((r) => r.type === 'equipment').map((r) => r.unit))]
+                      <UnitKindTabs value={unitTabs.equipment} onChange={(k) => setUnitTab('equipment', k)} />
+                      {unitTabs.equipment === 'camp' && (
+                        <CampUnitsManager campUnits={campUnits} canEdit={isAdmin || isSafety} onChange={(list) => saveMetaEntry(META_CAMP_UNITS, list)} />
+                      )}
+                      {[...new Set([...safetyInspections.filter((r) => r.type === 'equipment').map((r) => r.unit), ...campUnits])]
+                        .filter((u) => unitKindOf(u, campUnits) === unitTabs.equipment)
                         .sort((a, b) => a.localeCompare(b))
                         .map((unitName) => {
                           const records = safetyInspections
@@ -29592,7 +29864,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                           );
                         })}
 
-                      {safetyInspections.filter((r) => r.type === 'equipment').length === 0 && (
+                      {safetyInspections.filter((r) => r.type === 'equipment' && unitKindOf(r.unit, campUnits) === unitTabs.equipment).length === 0 && unitTabs.equipment !== 'camp' && (
                         <p className="text-sm" style={{ color: COLORS.inkDim }}>No equipment inspections on file yet.</p>
                       )}
                     </div>
@@ -29632,13 +29904,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     const unitRecords = safetyInspections.filter((r) => r.type === 'fuelTank' && r.unit === editingFuelTankUnit);
                     const existingForMonth = unitRecords.find((r) => r.month === fuelTankMonth);
                     const mostRecentPrior = unitRecords.slice().sort((a, b) => (b.dateOfInspection || '').localeCompare(a.dateOfInspection || ''))[0];
+                    const isCampTank = String(editingFuelTankUnit).startsWith('Camp: ');
+                    const campDefaults = isCampTank ? campTanks.find((t) => campTankKey(t.name) === editingFuelTankUnit) : null;
+                    const myInitials = String(currentMechanic || '').split(/\s+/).filter(Boolean).map((w) => w[0].toUpperCase()).join('');
+                    const FormComp = isCampTank ? CampTankForm : FuelTankUnitForm;
                     return (
-                      <FuelTankUnitForm
+                      <FormComp
+                        tankDefaults={campDefaults}
                         unit={editingFuelTankUnit}
                         month={fuelTankMonth}
                         priorRecord={mostRecentPrior}
                         existingRecord={existingForMonth}
-                        defaultInitials=""
+                        defaultInitials={myInitials}
                         submitting={submittingSafetyInspection}
                         onCancel={() => setEditingFuelTankUnit(null)}
                         onSubmit={async (fields) => {
@@ -29673,8 +29950,21 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         >›</button>
                       </div>
 
+                      <UnitKindTabs value={unitTabs.fuelTank} onChange={(k) => setUnitTab('fuelTank', k)} />
+                      {unitTabs.fuelTank === 'camp' ? (
+                        <CampTankSection
+                          tanks={campTanks}
+                          month={fuelTankMonth}
+                          records={safetyInspections}
+                          canEdit={isAdmin || isSafety}
+                          dueKeys={fuelTankDueSoonUnits}
+                          onOpen={(name) => setEditingFuelTankUnit(campTankKey(name))}
+                          onChangeTanks={(list) => saveMetaEntry(META_CAMP_TANKS, list)}
+                        />
+                      ) : (
+                      <React.Fragment>
                       <div className="space-y-2 mb-4">
-                        {fuelTankLedgerUnits.map((unit) => {
+                        {fuelTankLedgerUnits.filter((u) => unitKindOf(u, campUnits) === unitTabs.fuelTank).map((unit) => {
                           const record = safetyInspections.find((r) => r.type === 'fuelTank' && r.unit === unit && r.month === fuelTankMonth);
                           const isDueSoon = fuelTankDueSoonUnits.includes(unit);
                           return (
@@ -29829,6 +30119,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                             + Add Unit
                           </button>
                         )
+                      )}
+                      </React.Fragment>
                       )}
                     </div>
                   )}
