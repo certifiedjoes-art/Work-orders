@@ -2654,6 +2654,34 @@ function OfflineBanner({ isOnline, pendingCount }) {
 }
 
 // Shown on the main Shift screen when a shift has been open a very long time (almost certainly forgotten).
+// Clock-in popup for anyone with more than one unit/job in their list: asks which
+// one they're working on today. Shown every time they tap Clock In.
+function UnitPickerOverlay({ options, onPick, onCancel }) {
+  const [busy, setBusy] = React.useState(false);
+  return (
+    <div className="fixed inset-0 z-50 p-6" style={{ background: 'rgba(0,0,0,0.75)', minHeight: '100vh' }}>
+      <div className="w-full max-w-sm mx-auto my-8 rounded-2xl p-6 overflow-y-auto" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}`, maxHeight: '85vh' }}>
+        <p className="font-display text-xl font-bold mb-1">Which unit are you operating today?</p>
+        <p className="text-xs mb-4" style={{ color: COLORS.inkDim }}>Tap the one you're starting on.</p>
+        <div className="flex flex-col gap-2">
+          {options.map((opt) => (
+            <button
+              key={opt.value}
+              disabled={busy}
+              onClick={async () => { if (busy) return; setBusy(true); try { await onPick(opt.value); } finally { setBusy(false); } }}
+              className="w-full rounded-lg px-4 py-4 text-lg font-semibold text-left"
+              style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `2px solid ${COLORS.accent}` }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <button onClick={onCancel} className="w-full mt-4 text-sm underline" style={{ color: COLORS.inkDim }}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
 // Banked hours (WT1 15-hour cap): hours that went over 15 on a sheet are held
 // here. The employee picks one of their own sheets that has room — preferring
 // the same month the hours were banked in — and moves hours onto it.
@@ -5562,7 +5590,7 @@ function KeepAliveStatus() {
     </p>
   );
 }
-function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, isProduction, onOpenBoard, onNavigate, onLogout, onCheckUpdates, t }) {
+function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, showBanked, isProduction, onOpenBoard, onNavigate, onLogout, onCheckUpdates, t }) {
   if (!show) return null;
   const item = (icon, label, onClick, color) => (
     <button
@@ -5597,6 +5625,7 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, is
           {isLowData() ? (
             <div className="space-y-1 mb-4">
               {item('⏱️', 'Shift', () => onNavigate('shift'))}
+              {showBanked && item('🏦', 'Banked hours', () => onNavigate('bankedHours'))}
               {!isAdmin && item('🗒️', 'Timesheets', () => onNavigate('myTimesheets'))}
               {isAdmin && item('⚙️', 'Settings', () => onNavigate('settings'))}
             </div>
@@ -5606,6 +5635,7 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, is
             {(isAdmin || isSafety) && item('🛠️', 'Admin', () => onNavigate('admin'))}
             {item('⏱️', 'Shift', () => onNavigate('shift'))}
             {onOpenBoard && item('📋', 'Work Order Board', onOpenBoard)}
+            {showBanked && item('🏦', 'Banked hours', () => onNavigate('bankedHours'))}
             {!isAdmin && item('🗒️', 'Timesheets', () => onNavigate('myTimesheets'))}
             {item('🗺️', 'Maps', () => onNavigate('maps'))}
             {item('🛣️', 'Highway Map', () => onNavigate('highwayMap'))}
@@ -8450,6 +8480,11 @@ function winchLogMismatch(shift, logs) {
   const logIso = driverLogDutyStartIso(shift.employee, shift.start, logs);
   if (!logIso) return null;
   return Math.abs(new Date(shift.start) - new Date(logIso)) / 60000 > LOG_MATCH_MINUTES ? logIso : null;
+}
+// Who sees the Banked hours menu button: admin, safety, and anyone who has worked a capped machine (WT1).
+function bankedMenuVisible(isAdmin, isSafety, shifts, who) {
+  if (isAdmin || isSafety) return true;
+  return (shifts || []).some((x) => x.employee === who && shiftIsCapped(x.machine));
 }
 // Banked balance = everything banked out of this person's sheets minus what they've moved onto sheets.
 function bankedBalanceFor(shifts) {
@@ -16671,6 +16706,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [pdtEditingChecklistId, setPdtEditingChecklistId] = useState(null);
   const [pdtEditingDescription, setPdtEditingDescription] = useState(false);
   const [showAllMechanics, setShowAllMechanics] = useState(false);
+  const [unitPicker, setUnitPicker] = useState(false);
   const [todaysJobChoice, setTodaysJobChoice] = useState(null); // null (use primary) | a specific unit name | '__mechanic__' — only relevant for people with alternates set; resets naturally on reload, which is fine since it's re-asked whenever there's no open shift yet
   const [showPreTripForm, setShowPreTripForm] = useState(false);
   const [preTripTrailerOnly, setPreTripTrailerOnly] = useState(false);
@@ -21789,6 +21825,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     }
   };
 
+  // Tapping Clock In with more than one unit/job in the list opens a popup; picking one
+  // sets today's job and clocks in on it. Cook/day-rate picks just switch screens (they
+  // have their own punch buttons).
+  const pickUnitToday = async (value) => {
+    setUnitPicker(false);
+    setTodaysJobChoice(value);
+    const jt = jobTypeForValue(value);
+    if (jt === 'mechanic') { setScreen('dashboard'); await clockIn(); }
+    else if (jt === 'production') { setScreen('shift'); await startProductionShift(value); }
+    else setScreen('shift');
+  };
+  const unitPickerNode = unitPicker ? (
+    <UnitPickerOverlay options={altOptionsFor(currentMechanic)} onPick={pickUnitToday} onCancel={() => setUnitPicker(false)} />
+  ) : null;
   // Cook clock in/out: no lunch, no signature, no jobs — just punches. A
   // cook can punch in and out several times in one day.
   const cookClockIn = async () => {
@@ -23267,6 +23317,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             isAdmin={isAdmin}
             isSafety={isSafety}
             isForeman={isForeman}
+            showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
             isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
             onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -23726,6 +23777,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             mechanic={currentMechanic}
             isProduction={true}
             isForeman={isForeman}
+            showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
             isAdmin={isAdmin}
             isSafety={isSafety}
             onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -23843,6 +23895,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           isForeman={isForeman}
+          showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isAdmin={isAdmin}
             isSafety={isSafety}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -23913,20 +23966,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           {!openProductionShift ? (
             <div className="rounded-lg p-8 text-center" style={{ background: COLORS.surface, border: `2px solid ${COLORS.line}` }}>
               <p className="text-base mb-5" style={{ color: COLORS.inkDim }}>{checkingShift ? 'Checking your shift…' : 'Not clocked in'}</p>
-              <Btn onClick={() => startProductionShift(effectiveUnit || undefined)} disabled={checkingShift}>Clock In</Btn>
-              {hasAltRole(currentMechanic) && (
-                <div className="mt-4 text-left">
-                  <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Working as today:</label>
-                  <select
-                    value={todaysJobChoice || altOptionsFor(currentMechanic)[0].value}
-                    onChange={(e) => setTodaysJobChoice(e.target.value)}
-                    className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2"
-                    style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
-                  >
-                    {altOptionsFor(currentMechanic).map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                  </select>
-                </div>
-              )}
+              <Btn onClick={() => (hasAltRole(currentMechanic) ? setUnitPicker(true) : startProductionShift(effectiveUnit || undefined))} disabled={checkingShift}>Clock In</Btn>
+              {unitPickerNode}
             </div>
           ) : (
             <React.Fragment>
@@ -24215,6 +24256,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           isForeman={isForeman}
+          showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isAdmin={isAdmin}
             isSafety={isSafety}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -24262,20 +24304,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             {!openEntry ? (
               <React.Fragment>
                 <p className="text-base mb-5" style={{ color: COLORS.inkDim }}>{checkingShift ? 'Checking your shift…' : t('notClockedIn')}</p>
-                <Btn onClick={clockIn} disabled={timeClockActionPending || checkingShift}>{timeClockActionPending ? '…' : t('clockIn')}</Btn>
-                {hasAltRole(currentMechanic) && (
-                  <div className="mt-4 text-left">
-                    <label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>Working as today:</label>
-                    <select
-                      value={todaysJobChoice || altOptionsFor(currentMechanic)[0].value}
-                      onChange={(e) => { setTodaysJobChoice(e.target.value); setScreen('shift'); }}
-                      className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2"
-                      style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
-                    >
-                      {altOptionsFor(currentMechanic).map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                    </select>
-                  </div>
-                )}
+                <Btn onClick={() => (hasAltRole(currentMechanic) ? setUnitPicker(true) : clockIn())} disabled={timeClockActionPending || checkingShift}>{timeClockActionPending ? '…' : t('clockIn')}</Btn>
+                {unitPickerNode}
               </React.Fragment>
             ) : (
               <React.Fragment>
@@ -24441,6 +24471,67 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   }
 
   // ---------- MY TIMESHEETS (everyone: see + fix your own timecards) ----------
+  if (screen === 'bankedHours') {
+    const wtShifts = productionShifts.filter((x) => shiftIsCapped(x.machine));
+    const mineShifts = wtShifts.filter((x) => x.employee === currentMechanic);
+    const myBalance = bankedBalanceFor(mineShifts);
+    const byPerson = {};
+    wtShifts.forEach((x) => { (byPerson[x.employee] = byPerson[x.employee] || []).push(x); });
+    const people = Object.keys(byPerson)
+      .map((name) => {
+        const list = byPerson[name];
+        const bal = bankedBalanceFor(list);
+        const since = list.filter((x) => shiftBankedOutHours(x) > 0 && x.start).map((x) => x.start).sort()[0] || null;
+        return { name, bal, since };
+      })
+      .sort((a, b) => b.bal - a.bal || a.name.localeCompare(b.name));
+    return (
+      <div style={{ background: COLORS.bg, color: COLORS.ink, minHeight: '100vh' }} className="font-body p-5 sm:p-8">
+        {FONT_STYLE}
+        <OfflineBanner isOnline={isOnline} pendingCount={pendingWriteCount} />
+        <div className="max-w-3xl mx-auto">
+          <button onClick={() => setScreen(landingScreenFor(currentMechanic))} className="font-display text-xs uppercase tracking-wider mb-6 focus:outline-none hover:opacity-70 transition-opacity" style={{ color: COLORS.inkDim }}>
+            ← Back
+          </button>
+          <h1 className="font-display text-3xl font-bold mb-1">🏦 Banked hours</h1>
+          <p className="text-xs mb-5" style={{ color: COLORS.inkDim }}>Timesheets on WT1 can't go over {SHIFT_MAX_HOURS} hours. Anything over is banked here, to be added to a day that has room.</p>
+          {mineShifts.length > 0 && (
+            myBalance > 0 ? (
+              <BankedHoursCard
+                shifts={mineShifts}
+                onAdd={(target, hrs) => patchOneProductionShift(target.id, { bankedIn: [...(target.bankedIn || []), { hours: hrs, at: new Date().toISOString() }] })}
+              />
+            ) : (
+              <div className="rounded-lg p-4 mb-5" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+                <p className="text-sm font-semibold">You have no banked hours.</p>
+              </div>
+            )
+          )}
+          {(isAdmin || isSafety) && (
+            <React.Fragment>
+              <p className="font-display text-xs uppercase tracking-wider mb-2" style={{ color: COLORS.inkDim }}>WT1 employees</p>
+              {people.length === 0 ? (
+                <p className="text-sm" style={{ color: COLORS.inkDim }}>No WT1 timesheets yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {people.map((pp) => (
+                    <div key={pp.name} className="flex items-center justify-between rounded-lg px-4 py-3" style={{ background: COLORS.surface, border: `1px solid ${pp.bal > 0 ? COLORS.accent : COLORS.line}` }}>
+                      <div>
+                        <p className="text-sm font-semibold">{pp.name}</p>
+                        {pp.bal > 0 && pp.since && <p className="text-xs" style={{ color: COLORS.inkDim }}>Banking since {fmtDate(pp.since)}</p>}
+                      </div>
+                      <span className="font-bold" style={{ color: pp.bal > 0 ? COLORS.accent : COLORS.inkDim }}>{fmtHours(pp.bal)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </React.Fragment>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (screen === 'myTimesheets') {
     const today = todayStr();
     const myClockEntries = timesheets
@@ -25162,6 +25253,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isAdmin={isAdmin}
             isSafety={isSafety}
           isForeman={isForeman}
+          showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -26291,6 +26383,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isAdmin={isAdmin}
             isSafety={isSafety}
           isForeman={isForeman}
+          showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
@@ -26592,6 +26685,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isAdmin={isAdmin}
             isSafety={isSafety}
           isForeman={isForeman}
+          showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
           onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
