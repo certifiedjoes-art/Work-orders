@@ -8929,10 +8929,11 @@ function DowntimeButton({ activeDowntime, onStart, onEnd, actionPending, crewOpt
   const [whatFixed, setWhatFixed] = useState('');
   const [fixedBy, setFixedBy] = useState([]);
   const [otherBy, setOtherBy] = useState('');
-  const crew = [currentName, ...(crewOptions || [])].filter((n, i, arr) => n && arr.indexOf(n) === i);
-  const toggleBy = (n) => setFixedBy((cur) => (cur.includes(n) ? cur.filter((x) => x !== n) : [...cur, n]));
+  // Only mechanics can be picked, exactly one, and nobody is pre-selected.
+  const crew = (MECHANIC_CREW && MECHANIC_CREW.length ? MECHANIC_CREW : (crewOptions || [])).filter((n, i, arr) => n && arr.indexOf(n) === i);
+  const toggleBy = (n) => setFixedBy((cur) => (cur.includes(n) ? [] : [n]));
   const resetClose = () => { setClosing(false); setWhatFixed(''); setFixedBy([]); setOtherBy(''); };
-  const allBy = [...fixedBy, otherBy.trim()].filter(Boolean);
+  const allBy = [...fixedBy];
 
   if (activeDowntime) {
     if (!closing) {
@@ -8940,7 +8941,7 @@ function DowntimeButton({ activeDowntime, onStart, onEnd, actionPending, crewOpt
         <div className="mb-2 rounded-lg p-4" style={{ background: COLORS.surface, border: `2px solid #C1521A` }}>
           <p className="text-sm font-semibold mb-1" style={{ color: '#C1521A' }}>⚠ Down since {fmtTime(activeDowntime.start)}</p>
           <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>{activeDowntime.reason}</p>
-          <Btn onClick={() => { setFixedBy(currentName ? [currentName] : []); setClosing(true); }} disabled={actionPending}>✅ Back up</Btn>
+          <Btn onClick={() => { setFixedBy([]); setClosing(true); }} disabled={actionPending}>✅ Back up</Btn>
         </div>
       );
     }
@@ -8957,7 +8958,7 @@ function DowntimeButton({ activeDowntime, onStart, onEnd, actionPending, crewOpt
           className="w-full rounded-lg px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2 mb-3"
           style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
         />
-        <p className="text-sm font-semibold mb-1">Fixed by</p>
+        <p className="text-sm font-semibold mb-1">Which mechanic? <span className="font-normal" style={{ color: COLORS.inkDim }}>(pick one)</span></p>
         <div className="flex flex-wrap gap-2 mb-2">
           {crew.map((n) => {
             const on = fixedBy.includes(n);
@@ -8968,14 +8969,6 @@ function DowntimeButton({ activeDowntime, onStart, onEnd, actionPending, crewOpt
             );
           })}
         </div>
-        <input
-          type="text"
-          value={otherBy}
-          onChange={(e) => setOtherBy(e.target.value)}
-          placeholder="Someone else (type name)"
-          className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 mb-3"
-          style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
-        />
         <div className="flex flex-col gap-2">
           <Btn
             onClick={async () => { await onEnd({ fixed: true, whatFixed: whatFixed.trim(), fixedBy: allBy }); resetClose(); }}
