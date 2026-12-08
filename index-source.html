@@ -5599,6 +5599,130 @@ function KeepAliveStatus() {
     </p>
   );
 }
+
+// ---- Admin production chart (same numbers as the Monday production summary Excel) ----
+const DOWNTIME_FLAG_PCT = 10;
+function shiftDowntimeHrs(s) {
+  return ((s && s.downtimeLog) || []).reduce((sum, d) => {
+    if (!d || !d.start) return sum;
+    const end = d.end || s.end;
+    if (!end) return sum;
+    const ms = new Date(end) - new Date(d.start);
+    return sum + (ms > 0 ? ms / 3600000 : 0);
+  }, 0);
+}
+function prodWeekStart(dateStr) { // pay week runs Sunday–Saturday
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() - dt.getDay());
+  return localDateStr(dt);
+}
+function prodAddDays(dateStr, n) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d + n);
+  return localDateStr(dt);
+}
+function ProductionChartScreen({ shifts, unitTypes, onBack, isOnline, pendingCount }) {
+  const thisWeek = prodWeekStart(localDateStr(new Date()));
+  const [weekStart, setWeekStart] = useState(prodAddDays(thisWeek, -7)); // last full week
+  const weekEnd = prodAddDays(weekStart, 6);
+  const inWeek = shifts.filter((x) => {
+    if (!x || !x.end || !x.employee) return false;
+    const d = localDateFromIso(x.end);
+    return d >= weekStart && d <= weekEnd;
+  });
+  const people = {};
+  inWeek.forEach((x) => {
+    const p = people[x.employee] || (people[x.employee] = { machines: [], days: {}, hours: 0, down: 0, trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, types: {} });
+    if (x.machine && !p.machines.includes(x.machine)) p.machines.push(x.machine);
+    p.days[localDateFromIso(x.end)] = true;
+    p.hours += shiftTotalHours(x);
+    p.down += shiftDowntimeHrs(x);
+    const type = machineType(x.machine, unitTypes);
+    p.types[type] = true;
+    if (type === 'buncher') p.trees += parseFloat(x.trees) || 0;
+    if (type === 'skidder' || type === 'processor') { p.spruce += parseFloat(x.spruce) || 0; p.aspen += parseFloat(x.aspen) || 0; }
+    if (type === 'loader') { p.loads += parseFloat(x.loadCount) || 0; p.piles += parseFloat(x.topPileCount) || 0; }
+  });
+  const names = Object.keys(people).sort((a, b) => a.localeCompare(b));
+  const f1 = (n) => (Math.round(n * 10) / 10).toLocaleString();
+  const f2 = (n) => (Math.round(n * 100) / 100).toFixed(2);
+  const totalHours = names.reduce((a, n) => a + people[n].hours, 0);
+  const totalDown = names.reduce((a, n) => a + people[n].down, 0);
+  const Stat = ({ label, value }) => (
+    <div><p className="text-xs" style={{ color: COLORS.inkDim }}>{label}</p><p className="text-sm font-semibold font-mono">{value}</p></div>
+  );
+  return (
+    <div style={{ background: COLORS.bg, color: COLORS.ink, minHeight: '100vh' }} className="font-body p-5 sm:p-8">
+      {FONT_STYLE}
+      <OfflineBanner isOnline={isOnline} pendingCount={pendingCount} />
+      <div className="max-w-3xl mx-auto">
+        <button onClick={onBack} className="font-display text-xs uppercase tracking-wider mb-6 focus:outline-none" style={{ color: COLORS.inkDim }}>← Back</button>
+        <h1 className="font-display text-3xl font-bold mb-1">📊 Production chart</h1>
+        <div className="flex items-center justify-between my-4">
+          <button onClick={() => setWeekStart(prodAddDays(weekStart, -7))} className="px-3 py-2 rounded-lg text-sm font-bold" style={{ background: COLORS.surfaceRaised }}>◀</button>
+          <div className="text-center">
+            <p className="text-sm font-semibold">{fmtDate(weekStart)} – {fmtDate(weekEnd)}</p>
+            {weekStart !== thisWeek && <button onClick={() => setWeekStart(thisWeek)} className="text-xs underline" style={{ color: COLORS.accent }}>This week</button>}
+          </div>
+          <button onClick={() => setWeekStart(prodAddDays(weekStart, 7))} disabled={weekStart >= thisWeek} className="px-3 py-2 rounded-lg text-sm font-bold" style={{ background: COLORS.surfaceRaised, opacity: weekStart >= thisWeek ? 0.3 : 1 }}>▶</button>
+        </div>
+        {names.length === 0 ? (
+          <p className="text-sm" style={{ color: COLORS.inkDim }}>No production shifts this week.</p>
+        ) : (
+          <div className="space-y-3">
+            {names.map((n) => {
+              const p = people[n];
+              const prod = Math.max(0, p.hours - p.down);
+              const pct = p.hours > 0 ? (p.down / p.hours) * 100 : 0;
+              const flagged = pct >= DOWNTIME_FLAG_PCT;
+              const stems = p.trees + p.spruce + p.aspen;
+              const sa = p.types.skidder || p.types.processor;
+              return (
+                <div key={n} className="rounded-lg p-4" style={{ background: COLORS.surface, border: `${flagged ? 2 : 1}px solid ${flagged ? '#C1521A' : COLORS.line}` }}>
+                  <div className="flex items-start justify-between gap-2 mb-3">
+                    <div>
+                      <p className="font-display text-lg font-bold">{n}</p>
+                      <p className="text-xs" style={{ color: COLORS.inkDim }}>{p.machines.join(', ')} · {Object.keys(p.days).length} day{Object.keys(p.days).length === 1 ? '' : 's'}</p>
+                    </div>
+                    {flagged && <span className="text-xs font-bold" style={{ color: '#C1521A' }}>⚠ downtime</span>}
+                  </div>
+                  <div className="grid grid-cols-4 gap-3 mb-3">
+                    <Stat label="Hours" value={f2(p.hours)} />
+                    <Stat label="Downtime" value={f2(p.down)} />
+                    <Stat label="Down %" value={p.hours > 0 ? pct.toFixed(1) + '%' : '—'} />
+                    <Stat label="Productive" value={f2(prod)} />
+                  </div>
+                  <div className="grid grid-cols-4 gap-3">
+                    {p.types.buncher && <Stat label="Trees" value={p.trees.toLocaleString()} />}
+                    {sa && <Stat label="Spruce" value={p.spruce.toLocaleString()} />}
+                    {sa && <Stat label="Aspen" value={p.aspen.toLocaleString()} />}
+                    {p.types.loader && <Stat label="Loads" value={p.loads.toLocaleString()} />}
+                    {p.types.loader && <Stat label="Top piles" value={p.piles.toLocaleString()} />}
+                    {prod > 0 && stems > 0 && <Stat label="Stems / hr" value={f1(stems / prod)} />}
+                    {prod > 0 && sa && <Stat label="Spruce / hr" value={f1(p.spruce / prod)} />}
+                    {prod > 0 && sa && <Stat label="Aspen / hr" value={f1(p.aspen / prod)} />}
+                    {prod > 0 && p.types.loader && <Stat label="Loads / hr" value={f1(p.loads / prod)} />}
+                  </div>
+                </div>
+              );
+            })}
+            <div className="rounded-lg p-4" style={{ background: COLORS.surfaceRaised }}>
+              <p className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: COLORS.inkDim }}>Total</p>
+              <div className="grid grid-cols-4 gap-3">
+                <Stat label="Hours" value={f2(totalHours)} />
+                <Stat label="Downtime" value={f2(totalDown)} />
+                <Stat label="Down %" value={totalHours > 0 ? ((totalDown / totalHours) * 100).toFixed(1) + '%' : '—'} />
+                <Stat label="Productive" value={f2(Math.max(0, totalHours - totalDown))} />
+              </div>
+            </div>
+            <p className="text-xs" style={{ color: COLORS.inkDim }}>Productive hours = hours minus downtime. Stems / hr = trees (or spruce + aspen) per productive hour. ⚠ = downtime is {DOWNTIME_FLAG_PCT}% or more of hours. Pay week runs Sunday–Saturday.</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, showBanked, isProduction, onOpenBoard, onNavigate, onLogout, onCheckUpdates, t }) {
   if (!show) return null;
   const item = (icon, label, onClick, color) => (
@@ -5635,6 +5759,7 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, sh
             <div className="space-y-1 mb-4">
               {item('⏱️', 'Shift', () => onNavigate('shift'))}
               {showBanked && item('🏦', 'Banked hours', () => onNavigate('bankedHours'))}
+              {isAdmin && item('📊', 'Production chart', () => onNavigate('prodChart'))}
               {!isAdmin && item('🗒️', 'Timesheets', () => onNavigate('myTimesheets'))}
               {isAdmin && item('⚙️', 'Settings', () => onNavigate('settings'))}
             </div>
@@ -5645,6 +5770,7 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, sh
             {item('⏱️', 'Shift', () => onNavigate('shift'))}
             {onOpenBoard && item('📋', 'Work Order Board', onOpenBoard)}
             {showBanked && item('🏦', 'Banked hours', () => onNavigate('bankedHours'))}
+            {isAdmin && item('📊', 'Production chart', () => onNavigate('prodChart'))}
             {!isAdmin && item('🗒️', 'Timesheets', () => onNavigate('myTimesheets'))}
             {item('🗺️', 'Maps', () => onNavigate('maps'))}
             {item('🛣️', 'Highway Map', () => onNavigate('highwayMap'))}
@@ -24830,6 +24956,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   }
 
   // ---------- MY TIMESHEETS (everyone: see + fix your own timecards) ----------
+  if (screen === 'prodChart' && isAdmin) {
+    return <ProductionChartScreen shifts={productionShifts} unitTypes={unitTypes} onBack={() => setScreen(landingScreenFor(currentMechanic))} isOnline={isOnline} pendingCount={pendingWriteCount} />;
+  }
+
   if (screen === 'bankedHours') {
     const wtShifts = productionShifts.filter((x) => shiftIsCapped(x.machine));
     const mineShifts = wtShifts.filter((x) => x.employee === currentMechanic);

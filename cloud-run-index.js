@@ -1959,6 +1959,29 @@ if (body.mode === 'samsaraStats') {
         text: `Attached: timesheets and production for ${startStr} to ${endStr}.`,
         attachments,
       });
+      // Heads-up to the admins' phones: the in-app Production chart for last week is ready.
+      try {
+        const people = {};
+        Object.values(fullData.productionShiftRecords || {}).forEach((x) => {
+          if (!x || !x.end || !x.employee || shiftEndDate(x) < startStr || shiftEndDate(x) > endStr) return;
+          const p = people[x.employee] || (people[x.employee] = { hours: 0, down: 0 });
+          p.hours += shiftPaidHours(x);
+          p.down += shiftDowntimeHours(x);
+        });
+        const names = Object.keys(people);
+        const flagged = names.filter((n) => people[n].hours > 0 && (people[n].down / people[n].hours) * 100 >= DOWNTIME_FLAG_PERCENT).length;
+        if (names.length > 0) {
+          const adminSnap = await admin.database().ref('admins').once('value');
+          const tokensSnap = await admin.database().ref('pushTokens').once('value');
+          const adminNames = (adminSnap.val() || []).filter((n) => typeof n === 'string');
+          const tokens = tokensSnap.val() || {};
+          const body = `${names.length} ${names.length === 1 ? 'person' : 'people'}${flagged ? `, ${flagged} flagged for downtime` : ''}. Open Menu → Production chart.`;
+          await Promise.all(adminNames
+            .map((n) => tokens[slugify(n)])
+            .filter((t) => t && t.token && t.enabled !== false)
+            .map((t) => admin.messaging().send({ token: t.token, notification: { title: 'Weekly production is ready', body } }).catch((err) => console.error('production push failed', err))));
+        }
+      } catch (e) { console.error('Production push failed:', e); }
       results.push(`timesheet CSV sent to ${weeklyEmails.length} recipient(s)`);
     }
 
