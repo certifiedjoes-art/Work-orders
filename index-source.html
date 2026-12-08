@@ -5626,6 +5626,7 @@ function ProductionChartScreen({ shifts, unitTypes, onBack, isOnline, pendingCou
   const thisWeek = prodWeekStart(localDateStr(new Date()));
   const [weekStart, setWeekStart] = useState(prodAddDays(thisWeek, -7)); // last full week
   const weekEnd = prodAddDays(weekStart, 6);
+  const [openName, setOpenName] = useState(null);
   const inWeek = shifts.filter((x) => {
     if (!x || !x.end || !x.employee) return false;
     const d = localDateFromIso(x.end);
@@ -5680,7 +5681,7 @@ function ProductionChartScreen({ shifts, unitTypes, onBack, isOnline, pendingCou
               const sa = p.types.skidder || p.types.processor;
               return (
                 <div key={n} className="rounded-lg p-4" style={{ background: COLORS.surface, border: `${flagged ? 2 : 1}px solid ${flagged ? '#C1521A' : COLORS.line}` }}>
-                  <div className="flex items-start justify-between gap-2 mb-3">
+                  <div className="flex items-start justify-between gap-2 mb-3" onClick={() => setOpenName(openName === n ? null : n)} style={{ cursor: 'pointer' }}>
                     <div>
                       <p className="font-display text-lg font-bold">{n}</p>
                       <p className="text-xs" style={{ color: COLORS.inkDim }}>{p.machines.join(', ')} · {Object.keys(p.days).length} day{Object.keys(p.days).length === 1 ? '' : 's'}</p>
@@ -5704,6 +5705,26 @@ function ProductionChartScreen({ shifts, unitTypes, onBack, isOnline, pendingCou
                     {prod > 0 && sa && <Stat label="Aspen / hr" value={f1(p.aspen / prod)} />}
                     {prod > 0 && p.types.loader && <Stat label="Loads / hr" value={f1(p.loads / prod)} />}
                   </div>
+                  <button type="button" onClick={() => setOpenName(openName === n ? null : n)} className="text-xs underline mt-3" style={{ color: COLORS.accent }}>
+                    {openName === n ? 'Hide shifts' : `Show the ${inWeek.filter((x) => x.employee === n).length} shifts behind these numbers`}
+                  </button>
+                  {openName === n && (
+                    <div className="mt-2 space-y-1">
+                      {inWeek.filter((x) => x.employee === n).sort((a, b) => new Date(a.start || a.end) - new Date(b.start || b.end)).map((x) => {
+                        const t = machineType(x.machine, unitTypes);
+                        const counts = t === 'buncher' ? `${parseFloat(x.trees) || 0} trees`
+                          : (t === 'skidder' || t === 'processor') ? `${parseFloat(x.spruce) || 0} spruce · ${parseFloat(x.aspen) || 0} aspen`
+                          : t === 'loader' ? `${parseFloat(x.loadCount) || 0} loads · ${parseFloat(x.topPileCount) || 0} piles` : '';
+                        const dh = shiftDowntimeHrs(x);
+                        return (
+                          <div key={x.id} className="rounded px-3 py-2 text-xs" style={{ background: COLORS.surfaceRaised }}>
+                            <div className="flex justify-between"><span className="font-semibold">{fmtDate(localDateFromIso(x.end))} · {x.machine}{x.block ? ' · Block ' + x.block : ''}</span><span className="font-mono">{f2(shiftTotalHours(x))} h</span></div>
+                            <div className="flex justify-between" style={{ color: COLORS.inkDim }}><span>{fmtTime(x.start)}–{fmtTime(x.end)}{dh > 0 ? ` · down ${f2(dh)} h` : ''}</span><span>{counts || '—'}</span></div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -16390,6 +16411,39 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
 // Separate from the mechanic report emails above — this is specifically
 // where the biweekly extra-tasks billing summary should go once that
 // Cloud Function gets built. Ported from the standalone Timesheets app.
+// Admin: pick a date range and send the extra-task billing email right now (same file as the 1st/16th job).
+function BillingSendNow({ billingEmail }) {
+  const today = localDateStr(new Date());
+  const ym = today.slice(0, 8);
+  const [start, setStart] = useState(Number(today.slice(8)) > 15 ? ym + '01' : prodAddDays(ym + '01', -15).slice(0, 8) + '16');
+  const [end, setEnd] = useState(Number(today.slice(8)) > 15 ? ym + '15' : prodAddDays(ym + '01', -1));
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const send = async () => {
+    if (!billingEmail) { setMsg('Save a billing email above first.'); return; }
+    if (start > end) { setMsg('The start date is after the end date.'); return; }
+    if (!confirm(`Email the extra-task billing for ${start} to ${end} to ${billingEmail} now?`)) return;
+    setBusy(true); setMsg('');
+    try {
+      const res = await fetch(CLOUD_FUNCTION_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: APP_SECRET, mode: 'sendBilling', startStr: start, endStr: end }) });
+      const data = await res.json().catch(() => ({}));
+      setMsg(res.ok ? `Sent to ${data.to || billingEmail} ✓` : (data.error || 'Could not send. Try again.'));
+    } catch (e) { setMsg('No signal — try again when you have service.'); }
+    setBusy(false);
+  };
+  const inputStyle = { background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  return (
+    <div className="mt-4 pt-4" style={{ borderTop: `1px solid ${COLORS.line}` }}>
+      <p className="text-sm font-semibold mb-2">Send now</p>
+      <div className="flex gap-2 mb-2">
+        <div className="flex-1"><label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>From</label><input type="date" value={start} onChange={(e) => setStart(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm" style={inputStyle} /></div>
+        <div className="flex-1"><label className="block text-xs mb-1" style={{ color: COLORS.inkDim }}>To</label><input type="date" value={end} onChange={(e) => setEnd(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm" style={inputStyle} /></div>
+      </div>
+      <Btn onClick={send} disabled={busy}>{busy ? 'Sending…' : '📧 Send billing email now'}</Btn>
+      {msg && <p className="text-xs mt-2" style={{ color: COLORS.accent }}>{msg}</p>}
+    </div>
+  );
+}
 function BillingEmailEditor({ value, onSave }) {
   const [draft, setDraft] = useState(value || '');
   const [saved, setSaved] = useState(false);
@@ -26800,8 +26854,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           >
           {/* ---- Production billing email ---- */}
           <div className="rounded-lg p-5" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
-            <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Where the biweekly extra-tasks billing summary should go, once that Cloud Function is built.</p>
+            <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Where the extra-tasks billing summary goes. It is sent automatically on the 1st and the 16th.</p>
             <BillingEmailEditor value={productionSettings.billingEmail} onSave={(email) => persistProductionSettings({ ...productionSettings, billingEmail: email })} />
+            <BillingSendNow billingEmail={productionSettings.billingEmail} />
           </div>
           </AdminSection>
           )}

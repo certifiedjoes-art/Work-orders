@@ -1277,6 +1277,40 @@ exports.weeklyBackupAndEmail = async (req, res) => {
       return;
     }
 
+    // Admin's "Send now" button in Extra-Task Billing: emails the same billing CSV the 1st/16th job
+    // sends, for any date range picked in the app, to the billing email saved in the app.
+    if (body.mode === 'sendBilling') {
+      try {
+        const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+        if (!isDate(body.startStr) || !isDate(body.endStr) || body.startStr > body.endStr) {
+          res.status(400).json({ error: 'Bad date range' });
+          return;
+        }
+        const dbRef = admin.database();
+        const [psSnap, setSnap] = await Promise.all([
+          dbRef.ref('productionShiftRecords').once('value'),
+          dbRef.ref('productionSettings').once('value'),
+        ]);
+        const billingEmail = (setSnap.val() || {}).billingEmail;
+        if (!billingEmail) {
+          res.status(400).json({ error: 'No billing email saved yet' });
+          return;
+        }
+        const csv = extraTaskBillingCsv(psSnap.val(), body.startStr, body.endStr);
+        await sendEmail({
+          to: [billingEmail],
+          subject: `Harder Contracting — Extra-Task Billing (${body.startStr} to ${body.endStr})`,
+          text: `Attached: extra/billable tasks logged for ${body.startStr} to ${body.endStr}, grouped by employee with a subtotal for each.`,
+          attachments: [{ filename: `extra-task-billing-${body.startStr}.csv`, content: csvBuffer(csv).toString('base64') }],
+        });
+        res.status(200).json({ ok: true, to: billingEmail });
+      } catch (err) {
+        console.error('sendBilling failed:', err);
+        res.status(500).json({ error: err.message });
+      }
+      return;
+    }
+
     // The app's Export & Share buttons: builds the exact same Excel file the
     // automatic monthly email sends (one tab per person), for whatever date
     // range the app asks for, and hands it back to the phone to share.
