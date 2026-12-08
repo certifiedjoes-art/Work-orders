@@ -162,6 +162,102 @@ function getMostRecentCompletedWeek(now) {
   return { startStr: start.toISOString().slice(0, 10), endStr: sat.toISOString().slice(0, 10) };
 }
 
+
+// Weekly production summary workbook — one row per production employee for the
+// period, with hours, downtime, productive hours (hours minus downtime) and
+// production per productive hour. Sent as a second attachment on the Monday
+// email. Rates are live formulas, so they stay right if a number is edited.
+const DOWNTIME_FLAG_PERCENT = 10; // flag a row when downtime is at least this % of hours
+function shiftDowntimeHours(s) {
+  return ((s && s.downtimeLog) || []).reduce((sum, d) => {
+    if (!d || !d.start) return sum;
+    const end = d.end || s.end;
+    if (!end) return sum;
+    const ms = new Date(end) - new Date(d.start);
+    return sum + (ms > 0 ? ms / 3600000 : 0);
+  }, 0);
+}
+function productionSummaryXlsx(startStr, endStr, productionShifts, unitTypesMap) {
+  const shifts = Object.values(productionShifts || {}).filter((x) => x && x.end && x.employee && shiftEndDate(x) >= startStr && shiftEndDate(x) <= endStr);
+  const people = {};
+  shifts.forEach((x) => {
+    const p = people[x.employee] || (people[x.employee] = { machines: [], days: {}, hours: 0, down: 0, trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, types: {} });
+    if (x.machine && !p.machines.includes(x.machine)) p.machines.push(x.machine);
+    p.days[shiftEndDate(x)] = true;
+    p.hours += shiftPaidHours(x);
+    p.down += shiftDowntimeHours(x);
+    const type = machineType(x.machine, unitTypesMap);
+    p.types[type] = true;
+    if (type === 'buncher') p.trees += parseFloat(x.trees) || 0;
+    if (type === 'skidder' || type === 'processor') { p.spruce += parseFloat(x.spruce) || 0; p.aspen += parseFloat(x.aspen) || 0; }
+    if (type === 'loader') { p.loads += parseFloat(x.loadCount) || 0; p.piles += parseFloat(x.topPileCount) || 0; }
+  });
+  const names = Object.keys(people).sort((a, b) => a.localeCompare(b));
+  const header = ['Employee', 'Machine(s)', 'Days', 'Hours', 'Downtime hrs', 'Downtime %', 'Productive hrs', 'Trees', 'Spruce', 'Aspen', 'Loads', 'Top piles', 'Stems / hr', 'Spruce / hr', 'Aspen / hr', 'Loads / hr', 'Flag'];
+  const rows = [
+    ['Harder Contracting — Production Summary'],
+    [`Week: ${startStr} to ${endStr}`],
+    [],
+    header,
+  ];
+  const first = rows.length; // 0-based index of the first data row
+  names.forEach((n) => {
+    const p = people[n];
+    rows.push([
+      n, p.machines.join(', '), Object.keys(p.days).length, p.hours, p.down, '', '',
+      p.types.buncher ? p.trees : '', (p.types.skidder || p.types.processor) ? p.spruce : '', (p.types.skidder || p.types.processor) ? p.aspen : '',
+      p.types.loader ? p.loads : '', p.types.loader ? p.piles : '',
+      '', '', '', '', '',
+    ]);
+  });
+  const last = rows.length - 1;
+  const totalIdx = rows.length;
+  rows.push(['Total', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+  rows.push([]);
+  rows.push([`Productive hours = hours minus downtime. Stems / hr = trees (or spruce + aspen) per productive hour; spruce and aspen per hour split that total. ⚠ = downtime is ${DOWNTIME_FLAG_PERCENT}% or more of hours.`]);
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const num = (r, c, f, v, z) => { ws[XLSX.utils.encode_cell({ r, c })] = { t: 'n', f, v, z }; };
+  const str = (r, c, f, v) => { ws[XLSX.utils.encode_cell({ r, c })] = { t: 's', f, v }; };
+  const col = (c) => XLSX.utils.encode_col(c);
+  names.forEach((n, i) => {
+    const r = first + i;
+    const x = r + 1; // Excel row number
+    const p = people[n];
+    const prod = Math.max(0, p.hours - p.down);
+    // plain numbers (not text) for the hand-entered columns
+    ws[XLSX.utils.encode_cell({ r, c: 3 })] = { t: 'n', v: p.hours, z: '0.00' };
+    ws[XLSX.utils.encode_cell({ r, c: 4 })] = { t: 'n', v: Math.round(p.down * 100) / 100, z: '0.00' };
+    const pct = p.hours > 0 ? (p.down / p.hours) * 100 : 0;
+    if (p.hours > 0) num(r, 5, `E${x}/D${x}`, p.down / p.hours, '0.0%');
+    num(r, 6, `MAX(0,D${x}-E${x})`, prod, '0.00');
+    if (prod > 0) {
+      const stems = p.trees + p.spruce + p.aspen;
+      if (stems > 0) num(r, 12, `(N(H${x})+N(I${x})+N(J${x}))/G${x}`, stems / prod, '0.0');
+      if (p.types.skidder || p.types.processor) {
+        num(r, 13, `N(I${x})/G${x}`, p.spruce / prod, '0.0');
+        num(r, 14, `N(J${x})/G${x}`, p.aspen / prod, '0.0');
+      }
+      if (p.types.loader) num(r, 15, `N(K${x})/G${x}`, p.loads / prod, '0.0');
+    }
+    str(r, 16, `IF(F${x}>=${DOWNTIME_FLAG_PERCENT / 100},"⚠ downtime","")`, pct >= DOWNTIME_FLAG_PERCENT ? '⚠ downtime' : '');
+    [7, 8, 9, 10, 11].forEach((c) => { const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === 'n') cell.z = '#,##0'; });
+  });
+  if (names.length > 0) {
+    const sumTo = (c) => `SUM(${col(c)}${first + 1}:${col(c)}${last + 1})`;
+    const totalHours = names.reduce((a, n) => a + people[n].hours, 0);
+    const totalDown = names.reduce((a, n) => a + people[n].down, 0);
+    num(totalIdx, 3, sumTo(3), totalHours, '0.00');
+    num(totalIdx, 4, sumTo(4), Math.round(totalDown * 100) / 100, '0.00');
+    if (totalHours > 0) num(totalIdx, 5, `E${totalIdx + 1}/D${totalIdx + 1}`, totalDown / totalHours, '0.0%');
+    num(totalIdx, 6, sumTo(6), Math.max(0, totalHours - totalDown), '0.00');
+  }
+  ws['!cols'] = [18, 14, 6, 9, 12, 11, 13, 9, 9, 9, 8, 10, 11, 11, 11, 10, 13].map((w) => ({ wch: w }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Production summary');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
 // Only the one most recently completed week now, not the whole history —
 // this used to include every entry ever recorded, which is exactly what
 // was making the weekly email grow every single week.
@@ -451,6 +547,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     const zL = myTypes.has('loader') ? 0 : '';
     let total = 0;
     let cookDayTotal = 0;
+    let otTotal = 0;
     const prod = { trees: 0, spruce: 0, aspen: 0, loads: 0, piles: 0, buncher: false, sp: false, loader: false };
 
     for (const dateStr of dateList) {
@@ -463,6 +560,15 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
       }
 
       let dateShown = false;
+      // Overtime = hours past 10 in a day. Banked hours (WT1 15-hour cap) are ALWAYS overtime, so
+      // they count as overtime in full even when they land on a day that is otherwise under 10 hours.
+      const dayFirstRowIdx = rows.length;
+      const dayBanked = dayShifts.reduce((sum, s) => sum + ((s.bankedIn || []).reduce((a, b) => a + (parseFloat(b && b.hours) || 0), 0)), 0);
+      const dayHours = dayEntries.filter((e) => !cookDayInfo(e)).reduce((sum, e) => sum + computeHours(e), 0)
+        + dayShifts.reduce((sum, s) => sum + shiftPaidHours(s), 0);
+      let dayOvertime = Math.min(dayHours, Math.max(dayBanked, dayHours - 10));
+      dayOvertime = dayOvertime > 0.004 ? Math.round(dayOvertime * 100) / 100 : 0;
+      otTotal += dayOvertime;
 
       // Regular clock-in/out — a second stretch that day (left and came
       // back) is its own row right under the first, date left blank.
@@ -518,6 +624,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
         if (type === 'loader') { prod.loader = true; prod.loads += parseFloat(s.loadCount) || 0; prod.piles += parseFloat(s.topPileCount) || 0; }
         dateShown = true;
       });
+      if (dayOvertime > 0 && rows.length > dayFirstRowIdx) rows[dayFirstRowIdx].ot = dayOvertime;
     }
     // Hours are written as real numbers (not text) so Excel can add them up; the totals under the
     // columns are live SUM formulas, filled in after the sheet is built (see below).
@@ -535,6 +642,9 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     // New "Day" column right after Paid Hours (cooks are paid a day rate).
     rows.forEach((r, i) => r.splice(9, 0, i === 0 ? 'Day' : (r.dayText || '')));
     rows[0][10] = 'Jobs / Notes';
+    // New last column: overtime hours (hours past 10 in a day; banked hours always count), on the day's first row.
+    rows[monthTotalIdx].ot = Math.round(otTotal * 100) / 100;
+    rows.forEach((r, i) => { while (r.length < 17) r.push(''); r.push(i === 0 ? 'Overtime hrs' : (r.ot != null ? r.ot : '')); });
 
     // Receipts this person photographed for reimbursement, right under
     // their month total.
@@ -566,6 +676,11 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
       ws[XLSX.utils.encode_cell({ r, c })] = { t: 'n', f: `SUM(${col}2:${col}${monthTotalIdx})`, v: value, z: fmt };
     };
     setSum(monthTotalIdx, 8, 'I', Math.round(total * 100) / 100, '0.00');
+    setSum(monthTotalIdx, 17, 'R', Math.round(otTotal * 100) / 100, '0.00');
+    for (let r = 1; r < monthTotalIdx; r++) {
+      const c = ws[XLSX.utils.encode_cell({ r, c: 17 })];
+      if (c && c.t === 'n') c.z = '0.00';
+    }
     if (prod.buncher || prod.sp || prod.loader) {
       const pr = monthTotalIdx + 1;
       if (prod.buncher) setSum(pr, 11, 'L', prod.trees, '0');
@@ -588,7 +703,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     ws['!cols'] = [
       { wch: 12 }, { wch: 8 }, { wch: 10 }, { wch: 11 }, { wch: 11 },
       { wch: 11 }, { wch: 11 }, { wch: 10 }, { wch: 11 }, { wch: 10 }, { wch: 28 },
-      { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 },
+      { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }, { wch: 12 },
     ];
     // Excel tab names: max 31 characters, and can't contain : \ / ? * [ ]
     const baseName = name.replace(/[:\\/?*[\]]/g, '').slice(0, 31) || 'Sheet';
@@ -732,7 +847,7 @@ async function checkFuelTankReminders() {
 
   const units = metaSnap.val() || [];
   const unitTypesMap = unitTypesSnap.val() || {};
-  const extraUnits = (extraUnitsSnap.val() || []).filter((u) => typeof u === 'string' && u.trim());
+  const extraUnits = (extraUnitsSnap.val() || []).filter((u) => typeof u === 'string' && u.trim() && !u.startsWith('!'));
   const records = Object.values(recordsSnap.val() || {});
   const roles = rolesSnap.val() || {};
   const tokens = tokensSnap.val() || {};
@@ -1832,11 +1947,17 @@ if (body.mode === 'samsaraStats') {
     if (weeklyEmails.length > 0) {
       const { startStr, endStr } = getMostRecentCompletedWeek(new Date());
       const csvBase64 = csvBuffer(timesheetsToCsv(fullData.timesheetEntries, startStr, endStr, fullData.productionShiftRecords, fullData.unitTypes)).toString('base64');
+      const attachments = [{ filename: `timesheets-${startStr}-to-${endStr}.csv`, content: csvBase64 }];
+      // Production summary (one row per employee). If it ever fails, the timesheet email still goes out.
+      try {
+        const psBuf = productionSummaryXlsx(startStr, endStr, fullData.productionShiftRecords, fullData.unitTypes);
+        attachments.push({ filename: `production-summary-${startStr}-to-${endStr}.xlsx`, content: Buffer.from(psBuf).toString('base64') });
+      } catch (e) { console.error('Production summary failed:', e); }
       await sendEmail({
         to: weeklyEmails,
         subject: `Harder Contracting — Weekly Timesheets (${startStr} to ${endStr})`,
         text: `Attached: timesheets and production for ${startStr} to ${endStr}.`,
-        attachments: [{ filename: `timesheets-${startStr}-to-${endStr}.csv`, content: csvBase64 }],
+        attachments,
       });
       results.push(`timesheet CSV sent to ${weeklyEmails.length} recipient(s)`);
     }
