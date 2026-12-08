@@ -1289,7 +1289,7 @@ exports.weeklyBackupAndEmail = async (req, res) => {
         const dbRef = admin.database();
         const [psSnap, setSnap] = await Promise.all([
           dbRef.ref('productionShiftRecords').once('value'),
-          dbRef.ref('productionSettings').once('value'),
+          dbRef.ref('productionTimesheetSettings').once('value'),
         ]);
         const billingEmail = (setSnap.val() || {}).billingEmail;
         if (!billingEmail) {
@@ -1945,7 +1945,7 @@ if (body.mode === 'samsaraStats') {
         return;
       }
 
-      const billingEmail = (fullData.productionSettings || {}).billingEmail;
+      const billingEmail = (fullData.productionTimesheetSettings || fullData.productionSettings || {}).billingEmail;
       if (!billingEmail) {
         res.status(200).send('No billing email configured in the app yet — skipped this run.');
         return;
