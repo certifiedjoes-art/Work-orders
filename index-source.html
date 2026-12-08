@@ -1870,6 +1870,15 @@ const TRAINING_MATRIX_FIELDS = [
   { key: 'incidentInvestigationDate', label: 'Incident Investigation Training — Completion Date', type: 'date' },
   { key: 'inspectionTrainingDate', label: 'Inspection Training — Completion Date', type: 'date' },
 ];
+// Which matrix group a new hire lands in, from the unit on their invite.
+function trainingCategoryForUnitType(type) {
+  return ({
+    buncher: 'Heavy Equipment — Bunchers',
+    skidder: 'Heavy Equipment — Skidders',
+    processor: 'Heavy Equipment — Processors',
+    loader: 'Heavy Equipment — Log Loaders',
+  })[type] || 'Other Personnel';
+}
 const TRAINING_MATRIX_CATEGORIES = [
   'Management and Supervisory', 'Administrative/Sales',
   'Heavy Equipment — Bunchers', 'Heavy Equipment — Skidders', 'Heavy Equipment — Processors', 'Heavy Equipment — Log Loaders',
@@ -16388,6 +16397,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [trainingRecords, setTrainingRecords] = useState(() => cacheGet('trainingRecords', []));
   const [trainingMatrix, setTrainingMatrix] = useState(() => cacheGet('trainingMatrix', []));
   const [trainingMatrixExpanded, setTrainingMatrixExpanded] = useState(false);
+  const [matrixDrag, setMatrixDrag] = useState(null); // {id, name, x, y, overCat} while a name is being dragged
+  const matrixDragRef = useRef(null);
+  const matrixSuppressClickRef = useRef(false);
   const [editingTrainingPersonId, setEditingTrainingPersonId] = useState(null); // null = list view; 'new' = add form; else a person's id
   const [submittingTrainingPerson, setSubmittingTrainingPerson] = useState(false);
   const [importingTrainingMatrix, setImportingTrainingMatrix] = useState(false);
@@ -17852,6 +17864,14 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       createdAt: Date.now(),
       expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000, // a week — plenty of time to actually send and use it
     });
+    // New hire shows up in the training matrix right away, under the group for the unit on the invite.
+    try {
+      const already = trainingMatrix.some((x) => String(x.name || '').trim().toLowerCase() === trimmed.toLowerCase());
+      if (!already) {
+        const cat = trainingCategoryForUnitType(unit ? unitTypes[slugForUnit(unit)] : null);
+        await saveTrainingPerson({ name: trimmed, category: cat });
+      }
+    } catch (e) { /* the invite itself is what matters — the matrix entry can be added by hand */ }
     return `https://certifiedjoes-art.github.io/Work-orders/?inviteToken=${token}`;
   };
 
@@ -19544,6 +19564,69 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     setTrainingRecords(next);
     cacheSet('trainingRecords', next);
     await queueWrite('trainingRecords', { kind: 'save', entry: updated });
+  };
+  // Press and hold a name in the training matrix, then drag it onto another group.
+  useEffect(() => {
+    const h = (e) => { if (matrixDragRef.current && matrixDragRef.current.active && e.cancelable) e.preventDefault(); };
+    document.addEventListener('touchmove', h, { passive: false });
+    return () => document.removeEventListener('touchmove', h);
+  }, []);
+  const matrixPress = (e, person) => {
+    if (!(isAdmin || isSafety)) return;
+    if (e.button !== undefined && e.button > 0) return;
+    if (matrixDragRef.current) return;
+    const d = { id: person.id, name: person.name, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY, active: false, overCat: null, timer: null, scroller: null };
+    matrixDragRef.current = d;
+    const catAt = (x, y) => {
+      const el = document.elementFromPoint(x, y);
+      const box = el && el.closest ? el.closest('[data-matrix-cat]') : null;
+      return box ? box.getAttribute('data-matrix-cat') : null;
+    };
+    const cleanup = () => {
+      clearTimeout(d.timer);
+      clearInterval(d.scroller);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      matrixDragRef.current = null;
+    };
+    const onMove = (ev) => {
+      d.x = ev.clientX; d.y = ev.clientY;
+      if (!d.active) {
+        if (Math.abs(d.x - d.startX) > 10 || Math.abs(d.y - d.startY) > 10) cleanup(); // they're scrolling, not dragging
+        return;
+      }
+      d.overCat = catAt(d.x, d.y);
+      setMatrixDrag({ id: d.id, name: d.name, x: d.x, y: d.y, overCat: d.overCat });
+    };
+    const onUp = async () => {
+      const wasActive = d.active;
+      const cat = d.overCat;
+      cleanup();
+      setMatrixDrag(null);
+      if (wasActive) {
+        matrixSuppressClickRef.current = true;
+        setTimeout(() => { matrixSuppressClickRef.current = false; }, 400);
+        const person = trainingMatrix.find((x) => x.id === d.id);
+        if (cat && person && (person.category || TRAINING_MATRIX_CATEGORIES[0]) !== cat) {
+          await saveTrainingPerson({ ...person, category: cat });
+        }
+      }
+    };
+    const onCancel = () => { cleanup(); setMatrixDrag(null); };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    d.timer = setTimeout(() => {
+      d.active = true;
+      try { if (navigator.vibrate) navigator.vibrate(30); } catch (err) { /* ignore */ }
+      setMatrixDrag({ id: d.id, name: d.name, x: d.x, y: d.y, overCat: catAt(d.x, d.y) });
+      // Keep the page scrolling while a name is held near the top or bottom edge.
+      d.scroller = setInterval(() => {
+        if (d.y < 110) window.scrollBy(0, -14);
+        else if (d.y > window.innerHeight - 110) window.scrollBy(0, 14);
+      }, 16);
+    }, 450);
   };
   const saveTrainingPerson = async (person) => {
     const { pendingCertPhotos, ...rest } = person;
@@ -29008,12 +29091,26 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   </div>
                   )}
 
+                  {matrixDrag && (
+                    <div
+                      style={{ position: 'fixed', left: matrixDrag.x, top: matrixDrag.y, transform: 'translate(-50%, -140%)', zIndex: 70, pointerEvents: 'none', background: COLORS.accent, color: '#1B1F19', padding: '10px 16px', borderRadius: 12, fontWeight: 700, boxShadow: '0 6px 18px rgba(0,0,0,0.5)' }}
+                    >
+                      {matrixDrag.name}
+                    </div>
+                  )}
                   {[...TRAINING_MATRIX_CATEGORIES, ...new Set(trainingMatrix.map((p) => p.category).filter((c) => c && !TRAINING_MATRIX_CATEGORIES.includes(c)))].map((cat) => {
                     const people = trainingMatrix.filter((p) => (p.category || TRAINING_MATRIX_CATEGORIES[0]) === cat);
-                    if (people.length === 0) return null;
+                    if (people.length === 0 && !matrixDrag) return null;
+                    const dropHere = matrixDrag && matrixDrag.overCat === cat;
                     return (
-                      <div key={cat} className="mb-4">
+                      <div
+                        key={cat}
+                        data-matrix-cat={cat}
+                        className="mb-4 rounded-lg"
+                        style={dropHere ? { outline: `2px dashed ${COLORS.accent}`, outlineOffset: 4, background: `${COLORS.accent}1A` } : (matrixDrag ? { outline: `1px dashed ${COLORS.line}`, outlineOffset: 4 } : undefined)}
+                      >
                         <p className="font-display text-sm font-bold uppercase tracking-wide mb-2" style={{ color: COLORS.accent }}>{cat}</p>
+                        {people.length === 0 && <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>Drop here</p>}
                         <div className="space-y-2">
                           {people.map((p) => {
                             const status = trainingPersonStatus(p);
@@ -29023,14 +29120,16 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                               <div
                                 key={p.id}
                                 className="w-full flex items-center justify-between gap-3 rounded-lg px-3 py-3"
-                                style={{ background: COLORS.surfaceRaised }}
+                                style={{ background: COLORS.surfaceRaised, opacity: matrixDrag && matrixDrag.id === p.id ? 0.35 : 1 }}
                               >
                                 <button
                                   type="button"
                                   disabled={!canEdit}
-                                  onClick={() => canEdit && setEditingTrainingPersonId(p.id)}
+                                  onClick={() => { if (matrixSuppressClickRef.current) return; if (canEdit) setEditingTrainingPersonId(p.id); }}
+                                  onPointerDown={(e) => matrixPress(e, p)}
+                                  onContextMenu={(e) => e.preventDefault()}
                                   className="flex-1 text-left text-sm"
-                                  style={{ color: COLORS.ink, background: 'transparent' }}
+                                  style={{ color: COLORS.ink, background: 'transparent', WebkitUserSelect: 'none', userSelect: 'none', WebkitTouchCallout: 'none' }}
                                 >
                                   {p.name}{p.role ? ` — ${p.role}` : ''}
                                 </button>
