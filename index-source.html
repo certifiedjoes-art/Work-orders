@@ -6448,8 +6448,7 @@ const productionNumbersMessage = (blank) => 'Fill in your ' + blank.map((f) => f
 function approvalItemWarning(it) {
   if (it.kind === 'ts') { const e = it.raw; return e.clockIn && e.clockOut && new Date(e.clockOut) < new Date(e.clockIn) ? '⚠ Clock-out is before clock-in — hours are negative' : ''; }
   if (it.kind === 'prod') {
-    const sh = it.raw;
-    const neg = sh.start && sh.end && new Date(sh.end) < new Date(sh.start) ? '⚠ Clock-out is before clock-in — hours are negative' : '';
+    const neg = (it.raws || [it.raw]).some((sh) => sh.start && sh.end && new Date(sh.end) < new Date(sh.start)) ? '⚠ Clock-out is before clock-in — hours are negative' : '';
     const miss = it.missing && it.missing.length ? '⚠ Production numbers not entered (' + it.missing.join(', ') + ') — follow up with ' + it.person : '';
     return [neg, miss].filter(Boolean).join('  ');
   }
@@ -6597,10 +6596,31 @@ function buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprov
     const date = l.start.slice(0, 10);
     if (date >= APPROVALS_START_DATE && (l.end || date < today)) out.push({ id: l.id, kind: 'log', person: l.driver, date, raw: l });
   });
+  // One approval per person per day: a day's production stretches (blocks / machines) merge into one item.
+  out.sort((a, b) => (a.kind === 'prod' && b.kind === 'prod') ? new Date(a.raw.start || 0) - new Date(b.raw.start || 0) : 0);
+  const prodByKey = {};
+  const merged = [];
   out.forEach((it) => {
-    it.state = itemApprovalState(it, itemApprovals, tsApprovals, logApprovals);
+    if (it.kind !== 'prod') { merged.push(it); return; }
+    const k = it.person + '|' + it.date;
+    if (prodByKey[k]) { prodByKey[k].ids.push(it.id); prodByKey[k].raws.push(it.raw); return; }
+    it.ids = [it.id]; it.raws = [it.raw];
+    prodByKey[k] = it;
+    merged.push(it);
+  });
+  out.length = 0; merged.forEach((it) => out.push(it));
+  out.forEach((it) => {
+    if (it.kind === 'prod' && it.ids.length > 1) {
+      const states = it.ids.map((id) => itemApprovalState({ id, kind: 'prod', date: it.date }, itemApprovals, tsApprovals, logApprovals));
+      const changed = states.find((x) => x.status === 'changed');
+      it.state = changed || (states.every((x) => x.status === 'approved') ? states[0] : { status: 'pending' });
+    } else {
+      it.state = itemApprovalState(it, itemApprovals, tsApprovals, logApprovals);
+    }
     // Missing production numbers are a follow-up item for the safety coordinator only.
-    if (it.kind === 'prod' && showMissingNumbers) it.missing = missingProductionFields(it.raw, unitTypes).map((f) => f.label);
+    if (it.kind === 'prod' && showMissingNumbers) {
+      it.missing = [...new Set(it.raws.flatMap((r) => missingProductionFields(r, unitTypes).map((f) => f.label)))];
+    }
   });
   const kindOrder = { ts: 0, prod: 1, log: 2 };
   out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.person || '').localeCompare(b.person || '') || kindOrder[a.kind] - kindOrder[b.kind]);
@@ -6618,6 +6638,11 @@ function approvalItemSummary(it) {
     return `${fmtTime(e.clockIn)}–${fmtTime(e.clockOut)} · ${fmtHours(entryHours(e))}` + ((e.jobs || []).length ? ` · ${e.jobs.map((j) => j.unit).join(', ')}` : '');
   }
   if (it.kind === 'prod') {
+    const all = it.raws || [it.raw];
+    if (all.length > 1) {
+      const total = all.reduce((sum, sh) => sum + (sh.start && sh.end ? shiftTotalHours(sh) : 0), 0);
+      return `${fmtTime(all[0].start)}–${fmtTime(all[all.length - 1].end)} · ${fmtHours(total)} · ` + all.map((sh) => `${sh.machine || ''}${sh.block ? ' ' + sh.block : ''}`).join(' → ');
+    }
     const sh = it.raw;
     return `${sh.machine || ''}${sh.block ? ' · Block ' + sh.block : ''} · ${fmtTime(sh.start)}–${fmtTime(sh.end)}`;
   }
@@ -8451,12 +8476,17 @@ function shiftBankedOutHours(s) { return parseFloat(s && s.bankedOut) || 0; }
 function shiftRawHours(s) { return s && s.start && s.end ? Math.max(0, (new Date(s.end) - new Date(s.start)) / 3600000) : 0; }
 function shiftTotalHours(s) { return shiftRawHours(s) + shiftBankedInHours(s); }
 // The patch that closes a shift at endIso — capped at 15 h (excess banked) for capped machines.
-function shiftCapPatch(shift, endIso) {
+function shiftCapPatch(shift, endIso, allShifts) {
   if (!shift || !shiftIsCapped(shift.machine) || !shift.start) return { end: endIso };
+  // The 15 h limit is for the whole day: earlier stretches the same person worked that day count too.
+  const day = localDateFromIso(shift.start);
+  const prior = (allShifts || []).filter((x) => x && x.id !== shift.id && x.employee === shift.employee && x.start && x.end && localDateFromIso(x.start) === day)
+    .reduce((sum, x) => sum + shiftTotalHours(x), 0);
+  const allowed = Math.max(0, SHIFT_MAX_HOURS - prior);
   const raw = (new Date(endIso) - new Date(shift.start)) / 3600000;
-  if (!(raw > SHIFT_MAX_HOURS)) return { end: endIso };
-  const banked = Math.round((raw - SHIFT_MAX_HOURS) * 2) / 2;
-  return { end: new Date(new Date(shift.start).getTime() + SHIFT_MAX_HOURS * 3600000).toISOString(), bankedOut: banked };
+  if (!(raw > allowed)) return { end: endIso };
+  const banked = Math.round((raw - allowed) * 2) / 2;
+  return { end: new Date(new Date(shift.start).getTime() + allowed * 3600000).toISOString(), bankedOut: banked };
 }
 // WT1 clock-in must match the driver log. Returns the log's first on-duty/driving
 // start for the day the shift began (ISO), or null when there's nothing to compare
@@ -10793,40 +10823,64 @@ function DriverLogSection({ liveOdometer, driver, unitName, plate, homeTerminal,
 
 function ProductionShiftHistory({ shifts, editingId, onEdit, onCancelEdit, onSave, onDelete, unitTypes, units, isAdmin, isLocked }) {
   if (shifts.length === 0) return null;
+  // One timesheet per day: a day's stretches (blocks / machines) are shown together.
+  const days = [];
+  const byDay = {};
+  shifts.forEach((s) => {
+    const k = localDateFromIso(s.start || s.end) + '|' + (s.employee || '');
+    if (byDay[k]) { byDay[k].list.push(s); return; }
+    byDay[k] = { key: k, list: [s] };
+    days.push(byDay[k]);
+  });
+  const renderRow = (s, inGroup) => {
+    const lockedForWorker = !isAdmin && !!isLocked && isLocked(s);
+    return editingId === s.id && !lockedForWorker ? (
+      <ProductionShiftEditCard key={s.id} shift={s} unitTypes={unitTypes} units={units} onCancel={onCancelEdit} onSave={(patch) => onSave(s.id, patch)} onDelete={() => onDelete(s.id)} isAdmin={isAdmin} />
+    ) : (
+      <button
+        key={s.id}
+        onClick={() => { if (!lockedForWorker) onEdit(s.id); }}
+        className="w-full text-left rounded-lg p-3"
+        style={inGroup ? { background: COLORS.surfaceRaised } : { background: COLORS.surface, border: `1px solid ${COLORS.line}` }}
+      >
+        <div className="flex justify-between text-sm">
+          <span className="font-semibold">{inGroup ? s.machine : `${fmtDate(s.start)} — ${s.machine}`}</span>
+          <span style={{ color: COLORS.inkDim }}>{fmtTime(s.start)}–{fmtTime(s.end)}</span>
+        </div>
+        <div className="flex justify-between items-center mt-1">
+          <span className="text-xs" style={{ color: COLORS.inkDim }}>{s.block ? `Block ${s.block}` : ''}</span>
+          <span className="text-xs font-mono" style={{ color: COLORS.accent }}>{fmtHours(shiftTotalHours(s))}</span>
+        </div>
+        {machineType(s.machine, unitTypes) === 'fuel' && s.fuelLog && Object.keys(s.fuelLog).length > 0 && (
+          <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>
+            ⛽ {Object.values(s.fuelLog).flat().reduce((sum, v) => sum + (parseFloat(v) || 0), 0)} L across {Object.keys(s.fuelLog).length} unit{Object.keys(s.fuelLog).length > 1 ? 's' : ''}
+          </p>
+        )}
+        <div className="flex justify-end">
+          {lockedForWorker
+            ? <span className="text-xs font-semibold" style={{ color: COLORS.done }}>🔒 Locked — ask admin to fix a mistake</span>
+            : <span className="text-xs underline" style={{ color: COLORS.accent }}>Edit</span>}
+        </div>
+      </button>
+    );
+  };
   return (
     <div className="mt-8">
       <p className="font-display text-xs uppercase tracking-wider mb-3" style={{ color: COLORS.inkDim }}>Recent shifts</p>
       <div className="space-y-2">
-        {shifts.map((s) => {
-          const lockedForWorker = !isAdmin && !!isLocked && isLocked(s);
-          return editingId === s.id && !lockedForWorker ? (
-            <ProductionShiftEditCard key={s.id} shift={s} unitTypes={unitTypes} units={units} onCancel={onCancelEdit} onSave={(patch) => onSave(s.id, patch)} onDelete={() => onDelete(s.id)} isAdmin={isAdmin} />
-          ) : (
-            <button
-              key={s.id}
-              onClick={() => { if (!lockedForWorker) onEdit(s.id); }}
-              className="w-full text-left rounded-lg p-3"
-              style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}
-            >
-              <div className="flex justify-between text-sm">
-                <span className="font-semibold">{fmtDate(s.start)} — {s.machine}</span>
-                <span style={{ color: COLORS.inkDim }}>{fmtTime(s.start)}–{fmtTime(s.end)}</span>
+        {days.map((day) => {
+          if (day.list.length === 1) return renderRow(day.list[0], false);
+          const ordered = [...day.list].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
+          const total = ordered.reduce((sum, x) => sum + (x.start && x.end ? shiftTotalHours(x) : 0), 0);
+          return (
+            <div key={day.key} className="rounded-lg p-3" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+              <div className="flex justify-between text-sm mb-2">
+                <span className="font-semibold">{fmtDate(ordered[0].start)}</span>
+                <span style={{ color: COLORS.inkDim }}>{fmtTime(ordered[0].start)}–{fmtTime(ordered[ordered.length - 1].end)}</span>
               </div>
-              <div className="flex justify-between items-center mt-1">
-                <span className="text-xs" style={{ color: COLORS.inkDim }}>{s.block ? `Block ${s.block}` : ''}</span>
-                <span className="text-xs font-mono" style={{ color: COLORS.accent }}>{fmtHours(shiftTotalHours(s))}</span>
-              </div>
-              {machineType(s.machine, unitTypes) === 'fuel' && s.fuelLog && Object.keys(s.fuelLog).length > 0 && (
-                <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>
-                  ⛽ {Object.values(s.fuelLog).flat().reduce((sum, v) => sum + (parseFloat(v) || 0), 0)} L across {Object.keys(s.fuelLog).length} unit{Object.keys(s.fuelLog).length > 1 ? 's' : ''}
-                </p>
-              )}
-              <div className="flex justify-end">
-                {lockedForWorker
-                  ? <span className="text-xs font-semibold" style={{ color: COLORS.done }}>🔒 Locked — ask admin to fix a mistake</span>
-                  : <span className="text-xs underline" style={{ color: COLORS.accent }}>Edit</span>}
-              </div>
-            </button>
+              <p className="text-xs font-mono mb-2" style={{ color: COLORS.accent }}>Total for the day: <span className="font-bold">{fmtHours(total)}</span></p>
+              <div className="space-y-2">{ordered.map((x) => renderRow(x, true))}</div>
+            </div>
           );
         })}
       </div>
@@ -21269,7 +21323,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // A back-dated clock-out ("forgot to clock out yesterday") can't use
     // today's reading — hours stay as typed in that case.
     const hoursPatch = endOverride ? {} : await autoEndHoursPatch(openProductionShift);
-    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch });
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso, productionShifts), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch });
     // Earlier stretches of the same day (quick switches) get this same signature, so the whole day is signed.
     if (openProductionShift && openProductionShift.groupId) {
       const gid = openProductionShift.groupId;
@@ -21302,7 +21356,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const switchIso = new Date().toISOString();
     const groupId = cur.groupId || cur.id;
     const hoursPatch = await autoEndHoursPatch(cur);
-    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso), groupId, switchedTo: newMachine, ...hoursPatch });
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso, productionShifts), groupId, switchedTo: newMachine, ...hoursPatch });
     refreshEndHoursInBackground(cur.id, cur.machine);
     if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
       await endMachineTrack('productionShift', cur.id);
@@ -21323,7 +21377,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const switchIso = new Date().toISOString();
     const groupId = cur.groupId || cur.id;
     const hoursPatch = await autoEndHoursPatch(cur);
-    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso), groupId, switchedToBlock: newBlock, ...hoursPatch });
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso, productionShifts), groupId, switchedToBlock: newBlock, ...hoursPatch });
     refreshEndHoursInBackground(cur.id, cur.machine);
     if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
       await endMachineTrack('productionShift', cur.id);
@@ -21361,7 +21415,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const newMachine = pendingSwitchMachine;
     const switchIso = new Date().toISOString();
     const hoursPatch = await autoEndHoursPatch(openProductionShift);
-    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, switchIso), signature: signatureDataUrl, signedAt: switchIso, ...hoursPatch });
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, switchIso, productionShifts), signature: signatureDataUrl, signedAt: switchIso, ...hoursPatch });
     if (openProductionShift) refreshEndHoursInBackground(openProductionShift.id, openProductionShift.machine);
     if (openProductionShift && TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) {
       await endMachineTrack('productionShift', openProductionShift.id);
@@ -22164,11 +22218,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   const approveItem = async (item) => {
     const rec = { kind: item.kind, approvedBy: currentMechanic, approvedAt: new Date().toISOString() };
-    try { await writeItemApproval(item.id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
+    try { for (const id of (item.ids || [item.id])) await writeItemApproval(id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
   };
   const unapproveItem = async (item) => {
     const rec = { kind: item.kind, needsReapproval: true, changedBy: currentMechanic, changedAt: new Date().toISOString(), reason: 'Un-approved' };
-    try { await writeItemApproval(item.id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
+    try { for (const id of (item.ids || [item.id])) await writeItemApproval(id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
   };
   // A worker (not admin / safety coordinator) changed something that was already approved: it goes back to
   // needing approval and shows a "changed" flag. Brand new items simply start out as needing approval.
@@ -24792,16 +24846,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           }
           if (item.kind === 'prod') {
             return (
-              <ProductionShiftEditCard
-                key={item.id}
-                shift={item.raw}
-                unitTypes={unitTypes}
-                units={units}
-                onCancel={() => {}}
-                onSave={(patch) => updateProductionShift(item.id, patch)}
-                onDelete={() => deleteProductionShift(item.id)}
-                isAdmin={isAdmin || isSafety}
-              />
+              <div className="space-y-3">
+                {(item.raws || [item.raw]).map((sh) => (
+                  <ProductionShiftEditCard
+                    key={sh.id}
+                    shift={sh}
+                    unitTypes={unitTypes}
+                    units={units}
+                    onCancel={() => {}}
+                    onSave={(patch) => updateProductionShift(sh.id, patch)}
+                    onDelete={() => deleteProductionShift(sh.id)}
+                    isAdmin={isAdmin || isSafety}
+                  />
+                ))}
+              </div>
             );
           }
           return (
@@ -25212,7 +25270,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     combinedNames.forEach((name) => {
       const mechItems = (groupedByMechanic[name] || []).map((e) => ({ kind: 'mechanic', sortDate: e.date || '', data: e }));
       const prodItems = filteredProduction.filter((s) => s.employee === name).map((s) => ({ kind: 'production', sortDate: localDateFromIso(s.start || s.end), data: s }));
-      combinedByPerson[name] = [...mechItems, ...prodItems].sort((a, b) => (b.sortDate || '').localeCompare(a.sortDate || ''));
+      const sortedItems = [...mechItems, ...prodItems].sort((a, b) => (b.sortDate || '').localeCompare(a.sortDate || ''));
+      // One timesheet per day: a day's production stretches collapse into a single item.
+      const dayItems = [];
+      const dayByDate = {};
+      sortedItems.forEach((it) => {
+        if (it.kind !== 'production') { dayItems.push(it); return; }
+        if (dayByDate[it.sortDate]) { dayByDate[it.sortDate].shifts.push(it.data); return; }
+        const grp = { kind: 'productionDay', sortDate: it.sortDate, shifts: [it.data], data: it.data };
+        dayByDate[it.sortDate] = grp;
+        dayItems.push(grp);
+      });
+      combinedByPerson[name] = dayItems;
     });
     const clockedInNow = timesheets.filter((t) => !t.clockOut && t.date === todayStr());
 
@@ -26094,25 +26163,17 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                               isAdmin={adminAccess}
                               onConfirmHours={(val) => updateTimesheetEntry(item.data.id, { hoursConfirmedGood: val })}
                             />
-                          ) : editingShiftId === item.data.id ? (
-                            <ProductionShiftEditCard
-                              key={item.data.id}
-                              shift={item.data}
+                          ) : (
+                            <ProductionDayBlock
+                              key={'day-' + item.data.id}
+                              shifts={item.shifts}
                               unitTypes={unitTypes}
                               units={units}
-                              onCancel={() => setEditingShiftId(null)}
-                              onSave={(patch) => updateProductionShift(item.data.id, patch)}
-                              onDelete={() => deleteProductionShift(item.data.id)}
                               isAdmin={adminAccess}
-                            />
-                          ) : (
-                            <ProductionShiftCard
-                              key={item.data.id}
-                              shift={item.data}
-                              unitTypes={unitTypes}
-                              isAdmin={adminAccess}
-                              onEdit={() => setEditingShiftId(item.data.id)}
-                              onConfirmHours={(val) => updateProductionShift(item.data.id, { hoursConfirmedGood: val })}
+                              editingShiftId={editingShiftId}
+                              setEditingShiftId={setEditingShiftId}
+                              updateProductionShift={updateProductionShift}
+                              deleteProductionShift={deleteProductionShift}
                             />
                           )
                         ))}
@@ -31386,7 +31447,58 @@ function PrintableTimesheetEntry({ entry }) {
 // Show-raw-data toggle and Signed (view) expandable signature. The only
 // things layered on top are what's actually specific to a production
 // machine: which unit/block, fuel delivered, and any downtime logged.
-function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours }) {
+// One timesheet per person per day: all of a day's stretches (block changes, machine changes,
+// a second clock-in) sit together in one card with the day's total.
+function ProductionDayBlock({ shifts, unitTypes, units, isAdmin, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift }) {
+  const ordered = [...shifts].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
+  const renderStretch = (sh, embedded) => (
+    editingShiftId === sh.id ? (
+      <ProductionShiftEditCard
+        key={sh.id}
+        shift={sh}
+        unitTypes={unitTypes}
+        units={units}
+        onCancel={() => setEditingShiftId(null)}
+        onSave={(patch) => updateProductionShift(sh.id, patch)}
+        onDelete={() => deleteProductionShift(sh.id)}
+        isAdmin={isAdmin}
+      />
+    ) : (
+      <ProductionShiftCard
+        key={sh.id}
+        shift={sh}
+        unitTypes={unitTypes}
+        isAdmin={isAdmin}
+        embedded={embedded}
+        onEdit={() => setEditingShiftId(sh.id)}
+        onConfirmHours={(val) => updateProductionShift(sh.id, { hoursConfirmedGood: val })}
+      />
+    )
+  );
+  if (ordered.length === 1) return renderStretch(ordered[0], false);
+  const total = ordered.reduce((sum, x) => sum + (x.start && x.end ? shiftTotalHours(x) : 0), 0);
+  const last = ordered[ordered.length - 1];
+  const allEnded = ordered.every((x) => x.end);
+  return (
+    <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+      <div className="flex items-center justify-between mb-1">
+        <span className="font-display font-semibold">{fmtDate(ordered[0].start || ordered[0].end)}</span>
+        {isAdmin && <button onClick={() => window.print()} className="text-xs underline" style={{ color: COLORS.inkDim }}>🖨️ Print</button>}
+      </div>
+      <div className="flex flex-wrap gap-4 text-xs font-mono mb-1" style={{ color: COLORS.inkDim }}>
+        <span>In {fmtTime(ordered[0].start)}</span>
+        <span>Out {allEnded ? fmtTime(last.end) : '—'}</span>
+      </div>
+      <p className="text-xs font-mono mb-3" style={{ color: COLORS.accent }}>
+        Total for the day: <span className="font-bold">{fmtHours(total)}</span> · {ordered.length} parts
+      </p>
+      <div className="space-y-2">
+        {ordered.map((sh) => renderStretch(sh, true))}
+      </div>
+    </div>
+  );
+}
+function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours, embedded }) {
   const [showSignature, setShowSignature] = useState(false);
   const [showRawData, setShowRawData] = useState(false);
   const hours = shift.start && shift.end ? shiftTotalHours(shift) : null;
@@ -31396,11 +31508,11 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
   const fuelLiters = shift.fuelLog ? Object.values(shift.fuelLog).flat().reduce((sum, v) => sum + (parseFloat(v) || 0), 0) : 0;
 
   return (
-    <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+    <div className={embedded ? 'rounded-lg p-3' : 'rounded-lg p-4'} style={embedded ? { background: COLORS.surfaceRaised } : { background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
       <div className="flex items-center justify-between mb-2">
-        <span className="font-display font-semibold">{dateLabel}</span>
+        <span className="font-display font-semibold">{embedded ? `${shift.machine || ''}${shift.block ? ' · Block ' + shift.block : ''}` : dateLabel}</span>
         <div className="flex items-center gap-3">
-          {isAdmin && (
+          {isAdmin && !embedded && (
             <button onClick={() => window.print()} className="text-xs underline" style={{ color: COLORS.inkDim }}>🖨️ Print</button>
           )}
           <button onClick={onEdit} className="text-xs underline" style={{ color: COLORS.accent }}>Edit</button>
@@ -31413,17 +31525,17 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
       {!shift.end && (
         <p className="text-xs font-mono mb-2" style={{ color: COLORS.accent }}>🟢 Still clocked in</p>
       )}
-      {shift.groupId && (shift.switchedFrom || shift.switchedTo) && (
+      {!embedded && shift.groupId && (shift.switchedFrom || shift.switchedTo) && (
         <p className="text-xs font-mono mb-2" style={{ color: COLORS.accent }}>🔄 {shift.machine}: part of a day on more than one machine{shift.switchedFrom ? ` · from ${shift.switchedFrom}` : ''}{shift.switchedTo ? ` · then ${shift.switchedTo}` : ''}</p>
       )}
-      {blockSwitchText(shift) && (
+      {!embedded && blockSwitchText(shift) && (
         <p className="text-xs font-mono mb-2" style={{ color: COLORS.accent }}>{shift.machine}: part of a day on more than one block{blockSwitchText(shift)}</p>
       )}
       {hours != null && hours < 0 && <p className="text-xs font-mono mb-2" style={{ color: '#E07A5F' }}>⚠️ Clock-out is before clock-in — open Edit and fix the dates.</p>}
       {hours != null && (
         <p className="text-xs font-mono mb-2 flex flex-wrap items-center gap-2" style={{ color: hours > 24 && !shift.hoursConfirmedGood ? '#E07A5F' : hours > 16 && !shift.hoursConfirmedGood ? COLORS.progress : COLORS.accent }}>
           <span>
-            Total for the day: <span className="font-bold">{fmtHours(hours)}</span>
+            {embedded ? 'This part' : 'Total for the day'}: <span className="font-bold">{fmtHours(hours)}</span>
             {shift.hoursConfirmedGood
               ? (hours > 16 && ' — confirmed correct')
               : (
@@ -31453,9 +31565,11 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
           )}
         </p>
       )}
-      <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>
-        {shift.machine}{shift.block ? ` · Block ${shift.block}` : ''}
-      </p>
+      {!embedded && (
+        <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>
+          {shift.machine}{shift.block ? ` · Block ${shift.block}` : ''}
+        </p>
+      )}
       {machineType(shift.machine, unitTypes) === 'fuel' && shift.fuelLog && Object.keys(shift.fuelLog).length > 0 && (
         <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>
           ⛽ {fuelLiters} L across {Object.keys(shift.fuelLog).length} unit{Object.keys(shift.fuelLog).length > 1 ? 's' : ''}
