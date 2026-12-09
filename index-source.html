@@ -17009,6 +17009,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [showMachineTracksPanel, setShowMachineTracksPanel] = useState(false);
   // Admin tracks panel: false = only the last 12 hours, true = the 40 newest.
   const [showOlderTracks, setShowOlderTracks] = useState(false);
+  // Tracks are only downloaded while an admin has this switched on (off every time the app opens).
+  const [tracksOn, setTracksOn] = useState(false);
   const [olderStatus, setOlderStatus] = useState('');
   const [olderReload, setOlderReload] = useState(0);
   const liveTracksRef = useRef([]);
@@ -17564,10 +17566,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return () => { if (on) ref.off('value', on); };
   }, []);
 
-  // Tracks hold thousands of GPS points each and only admins can see them, so
-  // only an admin's device downloads them. Everyone else downloads none (and
+  // Tracks hold thousands of GPS points each and only admins can see them, and only
+  // while an admin switches them on in the Machine Tracks panel. Every other device downloads none (and
   // drops any copy an earlier version of the app saved on the device).
-  const canLoadTracks = !!currentMechanic && admins.includes(currentMechanic);
+  const canLoadTracks = tracksOn && !!currentMechanic && admins.includes(currentMechanic);
   useEffect(() => {
     if (!canLoadTracks) {
       setMachineTracks((prev) => (prev.length ? [] : prev));
@@ -28006,6 +28008,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 <h2 className="font-display text-lg font-bold">🛰️ Machine Tracks</h2>
                 <button onClick={() => setShowMachineTracksPanel(false)} className="text-2xl" style={{ color: COLORS.inkDim }}>✕</button>
               </div>
+              {!tracksOn ? (
+                <div>
+                  <p className="text-sm mb-3" style={{ color: COLORS.inkDim }}>Tracks are still being recorded in the background, but they are not downloaded to this phone. Turn them on only when you need to look at them.</p>
+                  <button onClick={() => setTracksOn(true)} className="w-full rounded-lg py-3 text-sm font-semibold" style={{ background: COLORS.accent, color: COLORS.bg }}>📥 Download and show tracks</button>
+                </div>
+              ) : (
+              <React.Fragment>
               <div className="flex items-center justify-between mb-3 gap-2">
                 <p className="text-xs" style={{ color: COLORS.inkDim }}>{showOlderTracks ? 'Showing the 40 newest tracks.' : 'Showing tracks from the last 12 hours.'}{showOlderTracks && olderStatus ? ' ' + olderStatus : ''} Tracks still open show on the map by default. Use Hide / Show on any track.</p>
                 {(shownTrackIds.length > 0 || machineTracks.some((t) => !t.endedAt && !hiddenOpenTrackIds.includes(t.id))) && (
@@ -28060,6 +28069,15 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 >
                   ↻ Re-download older tracks from the server
                 </button>
+              )}
+              <button
+                onClick={() => { setTracksOn(false); setShowOlderTracks(false); setShownTrackIds([]); }}
+                className="w-full rounded-lg py-2 mt-3 text-xs"
+                style={{ background: 'transparent', color: COLORS.inkDim, border: `1px solid ${COLORS.line}` }}
+              >
+                Turn tracks off (stop downloading)
+              </button>
+              </React.Fragment>
               )}
             </div>
           </div>
