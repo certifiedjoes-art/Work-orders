@@ -4457,7 +4457,7 @@ function MapCanvas({
       ))}
 
       {(pinsToShow || []).map((pin) => {
-        const def = PIN_TYPES[pin.type];
+        const def = pinTypeDef(pin.type);
         return (
           <g
             key={pin.id}
@@ -4487,7 +4487,7 @@ function MapCanvas({
 function MapPinForm({ type, canChoosePublic, onSubmit, onCancel }) {
   const [note, setNote] = useState('');
   const [isPublicChoice, setIsPublicChoice] = useState(false);
-  const def = PIN_TYPES[type];
+  const def = pinTypeDef(type);
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 150, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }}>
@@ -4546,7 +4546,7 @@ function PinTypePicker({ selected, onChoose, onClose }) {
 // delete it or (for Other pins, admin/foreman only) flip its visibility.
 function MapPinDetail({ pin, canManage, canTogglePublic, onDelete, onSetPublic, onClose }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const def = PIN_TYPES[pin.type];
+  const def = pinTypeDef(pin.type);
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 150, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }}>
@@ -9259,6 +9259,7 @@ const HOS_LIMITS = { driving: 13, onDuty: 15, cycle7day: 70 };
 // alwaysPublic: true means every pin of this type is visible to everyone,
 // regardless of who dropped it. false means it defaults private to
 // whoever dropped it, unless admin or foreman explicitly makes it public.
+const pinTypeDef = (t) => PIN_TYPES[t] || PIN_TYPES.other;
 const PIN_TYPES = {
   hazard: { label: 'Hazard', icon: '⚠️', color: '#E07A5F', alwaysPublic: true },
   wetland: { label: 'Wet Land', icon: '💧', color: '#5C8AA8', alwaysPublic: true },
@@ -20749,7 +20750,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       mapId, x, y, type,
       note: note.trim(),
       addedBy: currentMechanic,
-      isPublic: PIN_TYPES[type].alwaysPublic || !!isPublicChoice,
+      isPublic: pinTypeDef(type).alwaysPublic || !!isPublicChoice,
       time: new Date().toISOString(),
     };
     await saveOneMapPin(entry);
@@ -20764,7 +20765,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const canManagePin = (pin) => pin.addedBy === currentMechanic || isAdmin || isForeman;
   // A pin is visible if it's an always-public type, has been made public,
   // or belongs to the person looking at it.
-  const canSeePin = (pin) => PIN_TYPES[pin.type].alwaysPublic || pin.isPublic || pin.addedBy === currentMechanic;
+  const canSeePin = (pin) => pinTypeDef(pin.type).alwaysPublic || pin.isPublic || pin.addedBy === currentMechanic;
 
   const saveOneMapLine = async (line) => {
     const next = [...mapLines, line];
