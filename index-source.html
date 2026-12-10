@@ -4465,8 +4465,12 @@ function MapCanvas({
             onClick={(e) => { e.stopPropagation(); if (!anyDrawMode) onPinTap(pin.id); }}
             style={{ cursor: anyDrawMode ? 'crosshair' : 'pointer' }}
           >
-            <circle r="11" fill={def.color} stroke="#fff" strokeWidth="2" />
-            <text textAnchor="middle" y="5" fontSize="12">{def.icon}</text>
+            {/* Unseen larger circle so the small pin is still easy to tap */}
+            <circle r="13" fill="transparent" />
+            <g opacity="0.7">
+              <circle r="7" fill={def.color} stroke="#fff" strokeWidth="1.25" />
+              <text textAnchor="middle" y="3" fontSize="8">{def.icon}</text>
+            </g>
           </g>
         );
       })}
