@@ -315,7 +315,7 @@ function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTyp
     const day = byPersonDate[key];
     const hrs = day.entries.reduce((sum, e) => sum + computeHours(e), 0);
     const dayStr = day.entries.map((e) => cookDayInfo(e) ? cookDayInfo(e).label : '').filter(Boolean).join(' | ');
-    const jobsStr = day.entries.flatMap((e) => cookDayInfo(e) ? (e.notes ? [e.notes] : []) : Object.values(e.jobs || {}).map((j) => `${j.unit}: ${j.hours}h`)).join(' | ');
+    const jobsStr = day.entries.flatMap((e) => cookDayInfo(e) ? (e.notes ? [e.notes] : []) : Object.values(e.jobs || {}).map((j) => `${j.unit}: ${j.hours}h${j.desc ? ' - ' + j.desc : ''}`)).join(' | ');
     cookTotals[day.name] = (cookTotals[day.name] || 0) + day.entries.reduce((sum, e) => sum + (cookDayInfo(e) ? cookDayInfo(e).days : 0), 0);
     const workedThroughBreak = day.entries.some((e) => e.skippedLunch) ? 'Yes' : 'No';
 
@@ -749,7 +749,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
         total += hrs;
         const isCook = !!cookDayInfo(e);
         if (isCook) cookDayTotal += cookDayInfo(e).days;
-        const jobsStr = isCook ? (e.notes || '') : Object.values(e.jobs || {}).map((j) => `${j.unit}: ${j.hours}h`).join(', ');
+        const jobsStr = isCook ? (e.notes || '') : Object.values(e.jobs || {}).map((j) => `${j.unit}: ${j.hours}h${j.desc ? ' - ' + j.desc : ''}`).join(', ');
         const cookRow = [
           dateShown ? '' : dateStr,
           '', '',

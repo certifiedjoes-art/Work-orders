@@ -3416,7 +3416,7 @@ function ClockOutReviewOverlay({ show, openEntry, skippedLunch, mechanic, onConf
             <div className="flex justify-between text-sm"><span style={{ color: COLORS.inkDim }}>Break</span><span>None taken</span></div>
           )}
           {(openEntry.jobs || []).length > 0 && (
-            <div className="text-sm"><span style={{ color: COLORS.inkDim }}>Jobs: </span>{openEntry.jobs.map((j) => `${j.unit} (${j.hours}h)`).join(', ')}</div>
+            <div className="text-sm"><span style={{ color: COLORS.inkDim }}>Jobs: </span>{openEntry.jobs.map((j) => `${j.unit} (${j.hours}h)${j.desc ? ' ' + j.desc : ''}`).join(', ')}</div>
           )}
           <div className="flex justify-between pt-2" style={{ borderTop: `1px solid ${COLORS.line}` }}>
             <span className="font-semibold">Total</span>
@@ -22557,13 +22557,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     setPendingClockOutSkippedLunch(effectiveEntry.skippedLunch || false);
   };
 
-  const addTimesheetJob = async (entryId, unit, hours) => {
+  const addTimesheetJob = async (entryId, unit, hours, desc) => {
     const trimmedUnit = unit.trim();
     const parsedHours = parseFloat(hours);
     if (!trimmedUnit || !parsedHours || parsedHours <= 0) return;
     const entry = timesheets.find((t) => t.id === entryId);
     const currentJobs = (entry && entry.jobs) || [];
-    await patchOneTimesheetEntry(entryId, { jobs: [...currentJobs, { id: uid(), unit: trimmedUnit, hours: parsedHours }] });
+    await patchOneTimesheetEntry(entryId, { jobs: [...currentJobs, { id: uid(), unit: trimmedUnit, hours: parsedHours, desc: (desc || '').trim() }] });
   };
 
   const removeTimesheetJob = async (entryId, jobId) => {
@@ -22864,7 +22864,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           const dailyRegular = hours - dailyOvertime;
           regularTotal += dailyRegular;
           overtimeTotal += dailyOvertime;
-          const jobsStr = dayEntries.flatMap((e) => cookDayInfo(e) ? [cookDayInfo(e).label + (e.notes ? ': ' + e.notes : '')] : (e.jobs || []).map((j) => `${j.unit}: ${j.hours}h`)).join(' | ');
+          const jobsStr = dayEntries.flatMap((e) => cookDayInfo(e) ? [cookDayInfo(e).label + (e.notes ? ': ' + e.notes : '')] : (e.jobs || []).map((j) => `${j.unit}: ${j.hours}h${j.desc ? ' - ' + j.desc : ''}`)).join(' | ');
           cookDayTotal += dayEntries.reduce((sum, e) => sum + cookDaysOf(e), 0);
           const workedThroughBreak = dayEntries.some((e) => e.skippedLunch) ? 'Yes' : 'No';
           rows.push([
@@ -31835,7 +31835,7 @@ function WeekReviewTable({ entries, productionEntries, printMode }) {
     workedThruBreak: e.skippedLunch ? 'Yes' : 'No',
     paidHours: entryHours(e),
     signed: !!e.signature,
-    detail: cookDayInfo(e) ? '🍳 ' + cookDayInfo(e).label + (e.notes ? ' — ' + e.notes : '') : '🔧 ' + ((e.jobs || []).map((j) => `${j.unit}: ${j.hours}h`).join(' | ') || 'Mechanic'),
+    detail: cookDayInfo(e) ? '🍳 ' + cookDayInfo(e).label + (e.notes ? ' — ' + e.notes : '') : '🔧 ' + ((e.jobs || []).map((j) => `${j.unit}: ${j.hours}h${j.desc ? ' - ' + j.desc : ''}`).join(' | ') || 'Mechanic'),
   }));
   const productionRows = (productionEntries || []).map((s) => ({
     id: s.id,
@@ -31923,6 +31923,7 @@ function WeekReviewTable({ entries, productionEntries, printMode }) {
 function TimesheetJobsEditor({ entry, onAdd, onRemove }) {
   const [unit, setUnit] = useState('');
   const [hours, setHours] = useState('');
+  const [desc, setDesc] = useState('');
 
   return (
     <div className="rounded-lg p-5" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
@@ -31930,7 +31931,10 @@ function TimesheetJobsEditor({ entry, onAdd, onRemove }) {
         <div className="space-y-2 mb-4">
           {entry.jobs.map((j) => (
             <div key={j.id} className="flex items-center justify-between rounded-lg px-4 py-2.5" style={{ background: COLORS.surfaceRaised }}>
-              <span className="font-mono text-sm">{j.unit} — {j.hours}h</span>
+              <div className="min-w-0 mr-3">
+                <span className="font-mono text-sm">{j.unit} — {j.hours}h</span>
+                {j.desc && <p className="text-sm whitespace-pre-wrap" style={{ color: COLORS.inkDim }}>{j.desc}</p>}
+              </div>
               <button onClick={() => onRemove(entry.id, j.id)} className="text-sm" style={{ color: '#E07A5F' }}>✕</button>
             </div>
           ))}
@@ -31940,6 +31944,14 @@ function TimesheetJobsEditor({ entry, onAdd, onRemove }) {
         value={unit}
         onChange={(e) => setUnit(e.target.value)}
         placeholder="Unit # or job (e.g. Labour, Shop cleanup)"
+        className="w-full rounded-lg px-4 py-2.5 text-base mb-2 focus:outline-none focus:ring-2"
+        style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
+      />
+      <textarea
+        value={desc}
+        onChange={(e) => setDesc(e.target.value)}
+        placeholder="What did you do on it?"
+        rows={2}
         className="w-full rounded-lg px-4 py-2.5 text-base mb-2 focus:outline-none focus:ring-2"
         style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
       />
@@ -31956,9 +31968,10 @@ function TimesheetJobsEditor({ entry, onAdd, onRemove }) {
         <Btn
           onClick={() => {
             if (unit.trim() && parseFloat(hours) > 0) {
-              onAdd(entry.id, unit, hours);
+              onAdd(entry.id, unit, hours, desc);
               setUnit('');
               setHours('');
+              setDesc('');
             }
           }}
         >
@@ -32003,7 +32016,7 @@ function PrintableTimesheetEntry({ entry }) {
         <div style={{ marginBottom: 12 }}>
           <p style={{ fontSize: 11, fontWeight: 600, color: '#555', marginBottom: 4 }}>Jobs</p>
           {entry.jobs.map((j, i) => (
-            <p key={i} style={{ fontSize: 12 }}>{j.unit}: {j.hours}h</p>
+            <p key={i} style={{ fontSize: 12 }}>{j.unit}: {j.hours}h{j.desc ? ' - ' + j.desc : ''}</p>
           ))}
         </div>
       )}
@@ -32502,7 +32515,7 @@ function TimesheetEntryCardInner({ entry, locked, canEdit, isEditing, onEdit, on
       )}
       {(entry.jobs || []).length > 0 && (
         <p className="text-xs" style={{ color: COLORS.line }}>
-          {entry.jobs.map((j) => `${j.unit} (${j.hours}h)`).join(' • ')}
+          {entry.jobs.map((j) => `${j.unit} (${j.hours}h)${j.desc ? ' ' + j.desc : ''}`).join(' • ')}
         </p>
       )}
       {entry.signature && (
