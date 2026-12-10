@@ -20,6 +20,24 @@ function slugify(name) {
   return name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
+// A person can have an address from the iPhone app (native) and one from the
+// web app (token). Send to the iPhone app first, so one phone doesn't buzz
+// twice, and fall back to the web one if that fails.
+function canPush(info) {
+  return !!(info && (info.native || info.token) && info.enabled !== false);
+}
+
+async function sendPush(info, notification, failure) {
+  for (const token of [info.native, info.token].filter(Boolean)) {
+    try {
+      await admin.messaging().send({ token, notification, apns: { payload: { aps: { sound: 'default' } } } });
+      return;
+    } catch (err) {
+      console.error(failure, err);
+    }
+  }
+}
+
 // Sends a photo of a vendor receipt/invoice to Claude and asks for the
 // handful of fields worth pulling into a work order draft. Returns null
 // fields for anything that wasn't legible rather than guessing.
@@ -938,7 +956,7 @@ async function checkShiftReminders() {
     const slug = slugify(name);
     const sched = schedules[slug] || { start: '07:50', end: '17:50' };
     const tokenInfo = tokens[slug];
-    if (!tokenInfo || !tokenInfo.token || tokenInfo.enabled === false) return;
+    if (!canPush(tokenInfo)) return;
 
     const startReminder = minusMinutes(sched.start, 5);
     const endReminder = minusMinutes(sched.end, 5);
@@ -946,11 +964,11 @@ async function checkShiftReminders() {
     const alreadyEnd = reminded[slug] && reminded[slug].end === todayStr;
 
     if (nowHHMM === startReminder && !alreadyStart) {
-      sends.push({ token: tokenInfo.token, title: startTitle, body: startBody.replace(/\{time\}/g, sched.start) });
+      sends.push({ to: tokenInfo, title: startTitle, body: startBody.replace(/\{time\}/g, sched.start) });
       updates[`shiftRemindersSent/${slug}/start`] = todayStr;
     }
     if (nowHHMM === endReminder && !alreadyEnd) {
-      sends.push({ token: tokenInfo.token, title: endTitle, body: endBody.replace(/\{time\}/g, sched.end) });
+      sends.push({ to: tokenInfo, title: endTitle, body: endBody.replace(/\{time\}/g, sched.end) });
       updates[`shiftRemindersSent/${slug}/end`] = todayStr;
     }
   });
@@ -959,13 +977,7 @@ async function checkShiftReminders() {
     await db.ref().update(updates);
   }
 
-  await Promise.all(
-    sends.map((s) =>
-      admin.messaging().send({ token: s.token, notification: { title: s.title, body: s.body } }).catch((err) => {
-        console.error('push send failed', err);
-      })
-    )
-  );
+  await Promise.all(sends.map((s) => sendPush(s.to, { title: s.title, body: s.body }, 'push send failed')));
 
   return sends.length;
 }
@@ -1030,20 +1042,14 @@ async function checkFuelTankReminders() {
   const safetyCoordinatorSlugs = Object.keys(roles).filter((slug) => roles[slug] === 'safety');
   const sends = safetyCoordinatorSlugs
     .map((slug) => tokens[slug])
-    .filter((t) => t && t.token && t.enabled !== false)
+    .filter(canPush)
     .map((t) => ({
-      token: t.token,
+      to: t,
       title: 'Fuel Tank Ledger — inspections due',
       body: `${dueSoon.length} unit${dueSoon.length === 1 ? '' : 's'} due or overdue: ${dueSoon.join(', ')}`,
     }));
 
-  await Promise.all(
-    sends.map((s) =>
-      admin.messaging().send({ token: s.token, notification: { title: s.title, body: s.body } }).catch((err) => {
-        console.error('fuel tank reminder push send failed', err);
-      })
-    )
-  );
+  await Promise.all(sends.map((s) => sendPush(s.to, { title: s.title, body: s.body }, 'fuel tank reminder push send failed')));
 
   // Marked as sent for today regardless of whether anyone actually had a
   // token to receive it — the check for "was anything due" already ran,
@@ -1563,14 +1569,8 @@ exports.weeklyBackupAndEmail = async (req, res) => {
         const tokens = tokensSnap.val() || {};
         const targets = names
           .map((n) => tokens[slugify(n)])
-          .filter((t) => t && t.token && t.enabled !== false);
-        await Promise.all(
-          targets.map((t) =>
-            admin.messaging().send({ token: t.token, notification: { title, body: text } }).catch((err) => {
-              console.error('notifyUsers push send failed', err);
-            })
-          )
-        );
+          .filter(canPush);
+        await Promise.all(targets.map((t) => sendPush(t, { title, body: text }, 'notifyUsers push send failed')));
         res.status(200).json({ sent: targets.length, requested: names.length });
       } catch (err) {
         console.error(err);
@@ -2166,8 +2166,8 @@ if (body.mode === 'samsaraStats') {
           const body = `${names.length} ${names.length === 1 ? 'person' : 'people'}${flagged ? `, ${flagged} flagged for downtime` : ''}. Open Menu → Production chart.`;
           await Promise.all(adminNames
             .map((n) => tokens[slugify(n)])
-            .filter((t) => t && t.token && t.enabled !== false)
-            .map((t) => admin.messaging().send({ token: t.token, notification: { title: 'Weekly production is ready', body } }).catch((err) => console.error('production push failed', err))));
+            .filter(canPush)
+            .map((t) => sendPush(t, { title: 'Weekly production is ready', body }, 'production push failed')));
         }
       } catch (e) { console.error('Production push failed:', e); }
       results.push(`timesheet CSV sent to ${weeklyEmails.length} recipient(s)`);
