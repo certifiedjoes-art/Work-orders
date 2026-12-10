@@ -158,7 +158,7 @@
     var camp = false;
     try { camp = localStorage.getItem('lowDataMode') === '1'; } catch (e) { /* ignore */ }
     if (!camp || !window.firebase || !firebase.database || !firebase.database.Query) return;
-    var ALLOWED = { '': 1, 'meta': 1, 'admins': 1, 'roles': 1, 'unitAssignments': 1, 'altUnitAssignments': 1, 'unitTypes': 1, 'blocks': 1,
+    var ALLOWED = { '': 1, 'meta': 1, 'admins': 1, 'roles': 1, 'boardAccess': 1, 'unitAssignments': 1, 'altUnitAssignments': 1, 'unitTypes': 1, 'blocks': 1,
       'productionShiftRecords': 1, 'productionTimesheetSettings': 1, 'timesheetEntries': 1, 'timesheetApprovals': 1, 'timesheetSettings': 1,
       'authMigrated': 1, 'mechanicEmails': 1, 'pins': 1, '.info': 1, 'mapSettings': 0 };
     var origOn = firebase.database.Query.prototype.on;
@@ -17993,6 +17993,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return () => { clearTimeout(timer); clearTimeout(openAnyway); };
   }, [loading]);
 
+  // Who may open the work order board: boardAccess/<slug> = true. Until an admin
+  // has saved the list once (_on), nothing changes from how it was before.
+  const [boardAccess, setBoardAccess] = useState(() => cacheGet('boardAccess', {}));
+  const [boardDraft, setBoardDraft] = useState({});
+  useEffect(() => {
+    const ref = firebase.database().ref('boardAccess');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setBoardAccess(val);
+      cacheSet('boardAccess', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
   // ---- Unified Shift screen listeners ----
   useEffect(() => {
     const ref = firebase.database().ref('roles');
@@ -18944,6 +18958,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return 'employee';
   };
   const isForeman = !!currentMechanic && roleFor(currentMechanic) === 'foreman';
+  const hasBoardAccess = (name) => admins.includes(name) || !boardAccess._on || boardAccess[slugForMechanic(name)] === true;
+  // Who gets the board today, used to pre-tick the list the first time.
+  const boardByDefault = (name) => admins.includes(name) || jobTypeFor(name) === 'mechanic' || altListFor(name).includes('__mechanic__');
+  const boardSaveFailed = () => alert("That didn't save. Check your signal and try again.");
   const isSafety = !!currentMechanic && roleFor(currentMechanic) === 'safety';
   // ---- Diagnostics "View as": open the app exactly as another employee sees it, read-only ----
   const viewAsSavedRef = useRef(null);
@@ -21537,6 +21555,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     };
   }, [currentMechanic]);
 
+  // No board access: any work order screen goes to the person's own time clock.
+  useEffect(() => {
+    if (!currentMechanic || !boardAccess._on || (window.__viewAs && viewAsExample)) return;
+    if (!['dashboard', 'units', 'unit', 'order', 'machines'].includes(screen) || hasBoardAccess(currentMechanic)) return;
+    setScreen(usesShiftScreen(jobTypeFor(currentMechanic)) ? 'shift' : 'timeclock');
+  }, [screen, currentMechanic, boardAccess, admins]);
+
   // Camp iPad is timesheets only: anything else (maps, work orders, safety...) bounces
   // back to the person's own time screen.
   useEffect(() => {
@@ -22129,6 +22154,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const slug = slugForMechanic(name);
     await firebase.database().ref('roles/' + slug).remove().catch(() => {});
     await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
+    await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
     setShowRemoveConfirm(null);
   };
 
@@ -22144,6 +22170,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         const slug = slugForMechanic(m);
         await firebase.database().ref('roles/' + slug).remove().catch(() => {});
         await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
+        await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
       })
     );
     setShowRemoveAllConfirm(false);
@@ -23900,7 +23927,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             isForeman={isForeman}
             showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
             isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
             onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
             onCheckUpdates={async () => {
               try {
@@ -24474,7 +24501,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           onClose={() => setShowSidebar(false)}
           mechanic={currentMechanic}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           isForeman={isForeman}
           showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isAdmin={isAdmin}
@@ -24835,7 +24862,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           onClose={() => setShowSidebar(false)}
           mechanic={currentMechanic}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           isForeman={isForeman}
           showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isAdmin={isAdmin}
@@ -25855,7 +25882,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isForeman={isForeman}
           showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
           onCheckUpdates={async () => {
             try {
@@ -26131,6 +26158,25 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
 
           {/* ---- Employees: role + job + machine ---- */}
 
+          {isAdmin && !boardAccess._on && (
+            <div className="rounded-lg p-4 mb-4" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
+              <p className="font-display font-bold text-sm uppercase tracking-wide mb-1">Who gets the work order board?</p>
+              <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Ticked people have it now. Untick anyone who shouldn't, then save. After that, new people start without it.</p>
+              {mechanics.filter((m) => !admins.includes(m)).sort((a, b) => a.localeCompare(b)).map((m) => (
+                <label key={m} className="flex items-center gap-3 py-1.5 text-sm">
+                  <input type="checkbox" checked={m in boardDraft ? boardDraft[m] : boardByDefault(m)} onChange={(e) => setBoardDraft({ ...boardDraft, [m]: e.target.checked })} />
+                  <span>{m}</span>
+                </label>
+              ))}
+              <div className="mt-3">
+                <Btn onClick={() => {
+                  const next = { _on: true };
+                  mechanics.forEach((m) => { next[slugForMechanic(m)] = admins.includes(m) || (m in boardDraft ? boardDraft[m] : boardByDefault(m)); });
+                  firebase.database().ref('boardAccess').set(next).catch(boardSaveFailed);
+                }}>Save</Btn>
+              </div>
+            </div>
+          )}
           <label className="block mb-4">
             <select
               value={expandedEmployee || ''}
@@ -26183,6 +26229,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     <span className="text-xs px-2 py-1.5" style={{ color: COLORS.inkDim }}>{jobTypeFor(m) === 'mechanic' ? '🔧 Mechanic' : jobTypeFor(m) === 'cook' ? (assignedUnitFor(m) === '__day__' ? '👷 Day rate' : '🍳 Cook') : '⏱️ Operator'}</span>
                   </div>
                 </div>
+
+                {isAdmin && boardAccess._on && (
+                  <label className="flex items-center gap-3 mb-3 text-sm">
+                    <input type="checkbox" checked={hasBoardAccess(m)} disabled={mIsAdmin} onChange={(e) => firebase.database().ref('boardAccess/' + slugForMechanic(m)).set(e.target.checked).catch(boardSaveFailed)} />
+                    <span>Work order board{mIsAdmin ? ' (admins always have it)' : ''}</span>
+                  </label>
+                )}
 
                 {adminAccess ? (
                   <select
@@ -26978,7 +27031,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isForeman={isForeman}
           showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
           onCheckUpdates={async () => {
             try {
@@ -27280,7 +27333,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           isForeman={isForeman}
           showBanked={bankedMenuVisible(isAdmin, isSafety, productionShifts, currentMechanic)}
           isProduction={usesShiftScreen(jobTypeFor(currentMechanic))}
-          onOpenBoard={(!admins.includes(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
+          onOpenBoard={(!admins.includes(currentMechanic) && hasBoardAccess(currentMechanic) && (todaysJobChoice === '__mechanic__' || altListFor(currentMechanic).includes('__mechanic__'))) ? () => setScreen('dashboard') : null}
           onNavigate={(s, adminSection) => { setScreen(s); if (adminSection) setExpandedAdmin(adminSection); }}
           onCheckUpdates={async () => {
             try {
