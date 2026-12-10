@@ -4469,7 +4469,9 @@ function MapCanvas({
             <circle r="13" fill="transparent" />
             <g opacity="0.7">
               <circle r="7" fill={def.color} stroke="#fff" strokeWidth="1.25" />
-              <text textAnchor="middle" y="3" fontSize="8">{def.icon}</text>
+              {def.drawn
+                ? <path d={RUTS_PATH} transform="scale(0.64)" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
+                : <text textAnchor="middle" y="3" fontSize="8">{def.icon}</text>}
             </g>
           </g>
         );
@@ -4498,7 +4500,7 @@ function MapPinForm({ type, canChoosePublic, onSubmit, onCancel }) {
       <div className="w-full p-5" style={{ background: COLORS.bg, borderRadius: '16px 16px 0 0', border: `2px solid ${COLORS.line}`, borderBottom: 'none' }}>
         <h2 className="font-display text-lg font-bold mb-3 flex items-center gap-2">
           <span className="rounded-lg px-3 py-1.5 text-sm flex items-center gap-2" style={{ background: def.color, color: '#fff' }}>
-            <span>{def.icon}</span>{def.label}
+            <PinIcon def={def} />{def.label}
           </span>
         </h2>
         {!def.alwaysPublic && (
@@ -4537,7 +4539,7 @@ function PinTypePicker({ selected, onChoose, onClose }) {
               className="rounded-lg px-3 py-3 text-sm font-semibold flex items-center justify-center gap-2"
               style={{ background: selected === key ? def.color : COLORS.surfaceRaised, color: selected === key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}
             >
-              <span>{def.icon}</span>{def.label}
+              <PinIcon def={def} />{def.label}
             </button>
           ))}
         </div>
@@ -4556,7 +4558,7 @@ function MapPinDetail({ pin, canManage, canTogglePublic, onDelete, onSetPublic, 
     <div style={{ position: 'fixed', inset: 0, zIndex: 150, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }}>
       <div className="w-full p-5" style={{ background: COLORS.bg, borderRadius: '16px 16px 0 0', border: `2px solid ${COLORS.line}`, borderBottom: 'none' }}>
         <div className="flex items-center justify-between mb-3">
-          <h2 className="font-display text-lg font-bold flex items-center gap-2"><span>{def.icon}</span>{def.label}</h2>
+          <h2 className="font-display text-lg font-bold flex items-center gap-2"><PinIcon def={def} />{def.label}</h2>
           <button onClick={onClose} className="text-2xl" style={{ color: COLORS.inkDim }}>✕</button>
         </div>
         {pin.note && <p className="text-sm mb-3">{pin.note}</p>}
@@ -9264,11 +9266,24 @@ const HOS_LIMITS = { driving: 13, onDuty: 15, cycle7day: 70 };
 // regardless of who dropped it. false means it defaults private to
 // whoever dropped it, unless admin or foreman explicitly makes it public.
 const pinTypeDef = (t) => PIN_TYPES[t] || PIN_TYPES.other;
+// Drawn icon for pin types that have no matching emoji (machine ruts).
+const RUTS_PATH = 'M-4 -7C-1.5 -4 -6.5 -1 -4 2C-2.5 4 -3 5.5 -4 7M4 -7C6.5 -4 1.5 -1 4 2C5.5 4 5 5.5 4 7';
+function PinIcon({ def }) {
+  if (!def.drawn) return <span>{def.icon}</span>;
+  return (
+    <svg viewBox="-12 -12 24 24" width="20" height="20" style={{ flexShrink: 0 }}>
+      <circle r="11" fill={def.color} stroke="#fff" strokeWidth="1.75" />
+      <path d={RUTS_PATH} fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 const PIN_TYPES = {
   hazard: { label: 'Hazard', icon: '⚠️', color: '#E07A5F', alwaysPublic: true },
   wetland: { label: 'Wet Land', icon: '💧', color: '#5C8AA8', alwaysPublic: true },
   leftoverTrees: { label: 'Left Behind Trees', icon: '🌲', color: '#6FAE72', alwaysPublic: true },
   accident: { label: 'Accident / Incident', icon: '🚨', color: '#D14848', alwaysPublic: true },
+  ruts: { label: 'Machine Ruts', drawn: true, color: '#7A4E2B', alwaysPublic: true },
   other: { label: 'Other', icon: '📍', color: '#9B8AA8', alwaysPublic: false },
 };
 
@@ -27765,7 +27780,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                       'Cancel'
                     ) : (
                       <React.Fragment>
-                        <span>{PIN_TYPES[selectedPinType].icon}</span>
+                        <PinIcon def={pinTypeDef(selectedPinType)} />
                         Drop a pin
                       </React.Fragment>
                     )}
