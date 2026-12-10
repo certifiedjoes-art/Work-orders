@@ -4391,8 +4391,8 @@ function MapCanvas({
           onClick={(e) => { e.stopPropagation(); if (!anyDrawMode && onIdleTap) onIdleTap(st); }}
           style={{ cursor: anyDrawMode ? 'crosshair' : 'pointer' }}
         >
-          <circle r="16" fill="rgba(245,158,11,0.35)" stroke="#F59E0B" strokeWidth="3" />
-          <text textAnchor="middle" y="4" fontSize="10" fontWeight="bold" fill="#7A4A00">{st.minutes}m</text>
+          <circle r="11" fill="rgba(245,158,11,0.3)" stroke="#F59E0B" strokeWidth="2" opacity="0.8" />
+          <text textAnchor="middle" y="3" fontSize="8" fontWeight="bold" fill="#7A4A00">{st.minutes}m</text>
         </g>
       ))}
 
@@ -4447,12 +4447,16 @@ function MapCanvas({
 
       {(livePositions || []).map((pos) => (
         <g key={pos.name} transform={`translate(${pos.px}, ${pos.py})`} onClick={(e) => { e.stopPropagation(); if (!anyDrawMode && onLiveTap) onLiveTap(pos.name); }} style={{ cursor: anyDrawMode ? 'crosshair' : 'pointer' }}>
-          <circle r="10" fill="#fff" stroke={COLORS.accent} strokeWidth="2" />
+          {/* Unseen larger circle so the small icon is still easy to tap */}
+          <circle r="13" fill="transparent" />
+          <g opacity="0.7">
+          <circle r="7" fill="#fff" stroke={COLORS.accent} strokeWidth="1.25" />
           {pos.iconImage ? (
-            <image href={pos.iconImage} x="-9" y="-9" width="18" height="18" preserveAspectRatio="xMidYMid meet" />
+            <image href={pos.iconImage} x="-6" y="-6" width="12" height="12" preserveAspectRatio="xMidYMid meet" />
           ) : (
-            <text textAnchor="middle" y="4" fontSize="11">{pos.icon}</text>
+            <text textAnchor="middle" y="3" fontSize="8">{pos.icon}</text>
           )}
+          </g>
         </g>
       ))}
 
@@ -4862,7 +4866,8 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
     const { AdvancedMarkerElement, PinElement } = google.maps.marker;
 
     knownLocations.forEach((loc) => {
-      const pin = new PinElement({ background: '#7FA37E', borderColor: '#1B1F19', glyphColor: '#1B1F19' });
+      const pin = new PinElement({ background: '#7FA37E', borderColor: '#1B1F19', glyphColor: '#1B1F19', scale: 0.7 });
+      pin.element.style.opacity = '0.75';
       const marker = new AdvancedMarkerElement({
         map: mapObjRef.current,
         position: { lat: loc.lat, lng: loc.lng },
@@ -4881,7 +4886,7 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
       let content;
       if (pos.iconImage) {
         content = document.createElement('div');
-        content.style.width = '36px';
+        content.style.width = '24px';
         content.style.lineHeight = '0';
         content.style.filter = 'drop-shadow(0 1px 2px rgba(0,0,0,0.7))';
         const img = document.createElement('img');
@@ -4891,30 +4896,36 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
         content.appendChild(img);
       } else if (pos.iconSvg) {
         content = document.createElement('div');
-        content.style.width = '34px';
-        content.style.height = '34px';
+        content.style.width = '22px';
+        content.style.height = '22px';
         content.style.borderRadius = '50%';
         content.style.background = '#fff';
-        content.style.border = '2px solid #fff';
+        content.style.border = '1px solid #fff';
         content.style.boxShadow = '0 1px 3px rgba(0,0,0,0.6)';
         content.style.display = 'flex';
         content.style.alignItems = 'center';
         content.style.justifyContent = 'center';
-        content.style.padding = '4px';
+        content.style.padding = '2px';
         content.style.boxSizing = 'border-box';
         content.innerHTML = pos.iconSvg;
       } else {
         content = document.createElement('div');
-        content.style.fontSize = '26px';
+        content.style.fontSize = '18px';
         content.style.lineHeight = '1';
         content.style.filter = 'drop-shadow(0 1px 2px rgba(0,0,0,0.6))';
         content.textContent = pos.icon;
       }
+      content.style.opacity = '0.75';
+      // Unseen padding so the small icon is still easy to tap. No padding
+      // underneath, so the icon stays anchored on the same spot.
+      const hitArea = document.createElement('div');
+      hitArea.style.padding = '8px 8px 0';
+      hitArea.appendChild(content);
       const marker = new AdvancedMarkerElement({
         map: mapObjRef.current,
         position: { lat: pos.lat, lng: pos.lng },
         title: pos.name,
-        content,
+        content: hitArea,
       });
       marker.addListener('click', () => onMachineTapRef.current(pos.name));
       markersRef.current.push(marker);
