@@ -90,6 +90,22 @@ async function translateText(text, targetLang) {
   return data.data.translations[0].translatedText;
 }
 
+// Saves a backup file and returns a link that only works with its random token.
+async function saveBackup(data, dateStr) {
+  const bucket = admin.storage().bucket('harder-contracting.firebasestorage.app');
+  const path = `backups/backup-${dateStr}.json`;
+  const token = require('crypto').randomUUID();
+  await bucket.file(path).save(JSON.stringify(data), {
+    resumable: false,
+    contentType: 'application/json',
+    metadata: {
+      contentDisposition: `attachment; filename="backup-${dateStr}.json"`,
+      metadata: { firebaseStorageDownloadTokens: token },
+    },
+  });
+  return `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(path)}?alt=media&token=${token}`;
+}
+
 async function sendEmail({ to, subject, text, attachments }) {
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
@@ -2174,12 +2190,13 @@ if (body.mode === 'samsaraStats') {
     }
 
     if (backupEmails.length > 0) {
-      const backupBase64 = Buffer.from(JSON.stringify(fullData, null, 2)).toString('base64');
+      // The whole database is too big to attach (email limit is 40 MB), so it's
+      // saved to Firebase Storage and the email carries a private download link.
+      const link = await saveBackup(fullData, dateStr);
       await sendEmail({
         to: backupEmails,
         subject: `Harder Contracting — Weekly Backup (${dateStr})`,
-        text: 'Attached: a full backup of your work order app.',
-        attachments: [{ filename: `backup-${dateStr}.json`, content: backupBase64 }],
+        text: `A full backup of your work order app is ready to download:\n\n${link}\n\nAnyone with this link can open the backup, so don't forward this email.`,
       });
       results.push(`backup sent to ${backupEmails.length} recipient(s)`);
     }
