@@ -462,8 +462,8 @@ function getBillingPeriod(now) {
 // A subtotal row closes out each employee's block, and a grand total row
 // closes out the sheet — so the email is readable at a glance even before
 // anyone opens the actual line items.
-function extraTaskBillingCsv(productionShifts, startStr, endStr) {
-  const rows = [['Employee', 'Date', 'Ticket #', 'Description', 'Hours']];
+function extraTaskBillingCsv(productionShifts, startStr, endStr, unitTypesMap) {
+  const rows = [['Employee', 'Date', 'Ticket #', 'Unit', 'Description', 'Hours']];
   const filteredShifts = Object.values(productionShifts || {}).filter(
     (s) => s.end && shiftEndDate(s) >= startStr && shiftEndDate(s) <= endStr && (s.extraTasks || []).length > 0
   );
@@ -474,7 +474,7 @@ function extraTaskBillingCsv(productionShifts, startStr, endStr) {
     if (!byEmployee[name]) byEmployee[name] = [];
     (s.extraTasks || []).forEach((t) => {
       const hrs = parseFloat(t.hours) || 0;
-      if (hrs > 0) byEmployee[name].push({ date: shiftEndDate(s), desc: t.desc || '', hours: hrs });
+      if (hrs > 0) byEmployee[name].push({ date: shiftEndDate(s), unit: unitWithType(s.machine, unitTypesMap), desc: t.desc || '', hours: hrs });
     });
   });
 
@@ -484,17 +484,17 @@ function extraTaskBillingCsv(productionShifts, startStr, endStr) {
     if (tasks.length === 0) return;
     let subtotal = 0;
     tasks.forEach((t) => {
-      rows.push([name, t.date, ticketFor(name, t.date), t.desc, t.hours.toFixed(2)]);
+      rows.push([name, t.date, ticketFor(name, t.date), t.unit, t.desc, t.hours.toFixed(2)]);
       subtotal += t.hours;
     });
-    rows.push(['', '', '', `${name} subtotal:`, subtotal.toFixed(2)]);
+    rows.push(['', '', '', '', `${name} subtotal:`, subtotal.toFixed(2)]);
     grandTotal += subtotal;
   });
 
   if (rows.length === 1) {
-    rows.push(['No extra/billable tasks logged this period.', '', '', '', '']);
+    rows.push(['No extra/billable tasks logged this period.', '', '', '', '', '']);
   } else {
-    rows.push(['', '', '', 'Total:', grandTotal.toFixed(2)]);
+    rows.push(['', '', '', '', 'Total:', grandTotal.toFixed(2)]);
   }
 
   return toCsvRows(rows);
@@ -555,7 +555,7 @@ function renderTimesheetPdf(PDFDocument, name, days, unitTypesMap) {
         return h;
       };
       const stretches = day.shifts;
-      const units = [...new Set(stretches.map((s) => s.machine).filter(Boolean))].join(' / ');
+      const units = [...new Set(stretches.map((s) => s.machine).filter(Boolean))].map((u) => unitWithType(u, unitTypesMap)).join(' / ');
       const totalH = stretches.reduce((a, s) => a + shiftPaidHours(s), 0);
       const first = stretches[0], last = stretches[stretches.length - 1];
       if (!dry) {
@@ -574,7 +574,7 @@ function renderTimesheetPdf(PDFDocument, name, days, unitTypesMap) {
       };
       stretches.forEach((s, i) => {
         if (stretches.length > 1) {
-          if (!dry) doc.font('Helvetica-Bold').fontSize(9).fillColor(GREY).text(`${s.machine || ''}  ${fmtT(s.start)} – ${fmtT(s.end)}`, X, y, { width: W, lineBreak: false });
+          if (!dry) doc.font('Helvetica-Bold').fontSize(9).fillColor(GREY).text(`${unitWithType(s.machine, unitTypesMap)}  ${fmtT(s.start)} – ${fmtT(s.end)}`, X, y, { width: W, lineBreak: false });
           y += 13;
         }
         if (s.block) row('Block', s.block);
@@ -640,7 +640,7 @@ function renderTimesheetPdf(PDFDocument, name, days, unitTypesMap) {
 
 // CSV summary + one printable PDF per employee that had extra billable hours.
 async function buildBillingAttachments(productionShifts, unitTypesMap, startStr, endStr) {
-  const csv = extraTaskBillingCsv(productionShifts, startStr, endStr);
+  const csv = extraTaskBillingCsv(productionShifts, startStr, endStr, unitTypesMap);
   const attachments = [{ filename: `extra-task-billing-${startStr}.csv`, content: csvBuffer(csv).toString('base64') }];
   const cards = billingDayCards(productionShifts, startStr, endStr);
   const names = Object.keys(cards).sort((a, b) => a.localeCompare(b));
@@ -664,6 +664,16 @@ function slugForUnit(name) {
 }
 function machineType(name, unitTypesMap) {
   return (unitTypesMap || {})[slugForUnit(name || '')];
+}
+// Unit number with the kind of machine, e.g. "B4 (Buncher)".
+const UNIT_TYPE_NAMES = {
+  buncher: 'Buncher', processor: 'Processor', skidder: 'Skidder', loader: 'Log Loader',
+  crawler: 'Crawler', grader: 'Grader', winch: 'Winch Truck', fuel: 'Fuel Truck', excavator: 'Excavator',
+  truck: 'Service Truck', pickup: 'Pickup', trailer: 'Trailer', lightTower: 'Light Tower', genset: 'Genset',
+};
+function unitWithType(unit, unitTypesMap) {
+  const type = UNIT_TYPE_NAMES[machineType(unit, unitTypesMap)];
+  return unit && type ? `${unit} (${type})` : (unit || '');
 }
 // Mirrors the app's own productionSummary() — same field names per machine
 // type, so a block's production numbers here read exactly like they do in
