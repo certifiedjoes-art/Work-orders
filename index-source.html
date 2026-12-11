@@ -4265,7 +4265,7 @@ function MapCanvas({
   viewBoxWidth, viewBoxHeight, backgroundImageUrl, onBackgroundError,
   pinsToShow, linesToShow, placingPin, measureMode, areaMode, pencilMode, drawingPoints, drawingStrokes, trackingLine,
   calibrating, refPoints, livePositions, liveTrails, myPosition,
-  onMapTap, onFreehandStart, onFreehandPoint, onFreehandEnd, onFreehandCancel, onPinTap, onLineTap, onLiveTap, onTrailTap, idleStops, onIdleTap,
+  onMapTap, onMeasurePointMove, onFreehandStart, onFreehandPoint, onFreehandEnd, onFreehandCancel, onPinTap, onLineTap, onLiveTap, onTrailTap, idleStops, onIdleTap,
 
 }) {
   const svgRef = useRef(null);
@@ -4314,6 +4314,46 @@ function MapCanvas({
     pt.y = clientY;
     const local = pt.matrixTransform(screenCTM.inverse());
     return { x: Math.round(local.x), y: Math.round(local.y) };
+  };
+
+  // Touch-and-hold a measuring dot, then drag to move it. Holding first
+  // (about a third of a second) keeps a normal tap or a map pan from
+  // nudging a corner by accident.
+  const [grabbedDot, setGrabbedDot] = useState(null);
+  const dotHold = useRef({ timer: null, idx: null, id: null, x: 0, y: 0, moving: false });
+  const clearDotHold = () => {
+    if (dotHold.current.timer) clearTimeout(dotHold.current.timer);
+    dotHold.current = { timer: null, idx: null, id: null, x: 0, y: 0, moving: false };
+    setGrabbedDot(null);
+  };
+  const dotDown = (e, idx) => {
+    e.stopPropagation();
+    const target = e.currentTarget;
+    const id = e.pointerId;
+    clearDotHold();
+    dotHold.current = { timer: null, idx, id, x: e.clientX, y: e.clientY, moving: false };
+    dotHold.current.timer = setTimeout(() => {
+      dotHold.current.moving = true;
+      setGrabbedDot(idx);
+      try { target.setPointerCapture(id); } catch (err) { /* ignore */ }
+      if (navigator.vibrate) navigator.vibrate(15);
+    }, 350);
+  };
+  const dotMove = (e) => {
+    const h = dotHold.current;
+    if (h.id !== e.pointerId) return;
+    if (!h.moving) {
+      // Finger moved before the hold finished: that's a pan, not a grab.
+      if (Math.hypot(e.clientX - h.x, e.clientY - h.y) > 10) clearDotHold();
+      return;
+    }
+    e.stopPropagation();
+    const local = toLocal(e.clientX, e.clientY);
+    if (local && onMeasurePointMove) onMeasurePointMove(h.idx, local.x, local.y);
+  };
+  const dotUp = (e) => {
+    if (dotHold.current.id !== e.pointerId) return;
+    clearDotHold();
   };
 
   const handleClick = (e) => {
@@ -4488,11 +4528,23 @@ function MapCanvas({
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-          {measureMode && drawingPoints.map((p, i) => (
-            <circle key={i} cx={p.x} cy={p.y} r="4" fill={COLORS.accent} stroke="#fff" strokeWidth="1.5" />
-          ))}
         </g>
       )}
+      {measureMode && drawingPoints && drawingPoints.map((p, i) => (
+        <g key={'md' + i}>
+          <circle cx={p.x} cy={p.y} r={grabbedDot === i ? 7 : 4} fill={COLORS.accent} stroke="#fff" strokeWidth="1.5" style={{ pointerEvents: 'none' }} />
+          {/* Bigger invisible circle so a fingertip can catch the dot */}
+          <circle
+            cx={p.x} cy={p.y} r="16" fill="transparent"
+            style={{ pointerEvents: 'all', touchAction: 'none', cursor: 'grab' }}
+            onPointerDown={(e) => dotDown(e, i)}
+            onPointerMove={dotMove}
+            onPointerUp={dotUp}
+            onPointerCancel={dotUp}
+            onClick={(e) => e.stopPropagation()}
+          />
+        </g>
+      ))}
 
       {calibrating && (refPoints || []).map((p, i) => (
         <g key={i} transform={`translate(${p.px}, ${p.py})`} style={{ pointerEvents: 'none' }}>
@@ -27904,6 +27956,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   livePositions={currentMapLivePositions}
                   liveTrails={currentMapLiveTrails}
                   myPosition={currentMapMyPosition}
+                  onMeasurePointMove={(i, x, y) => setLinePoints((pts) => pts.map((q, j) => (j === i ? { x, y } : q)))}
                   onMapTap={(x, y) => {
                     if (calibratingMap) {
                       setPendingCalibrationPixel({ px: x, py: y });
