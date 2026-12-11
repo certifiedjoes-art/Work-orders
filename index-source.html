@@ -6673,6 +6673,58 @@ function daysNeedingTickets(timesheets, shifts) {
   (shifts || []).forEach((x) => { if (x && x.end) add(x.employee, localDateFromIso(x.end)); });
   return Object.keys(days).sort((a, b) => days[a].localeCompare(days[b]) || a.localeCompare(b));
 }
+// ---- Extra-job choices: admin keeps the list, operators pick one --------
+// Saved as one line, "Choice #crossing", so every report reads it as before.
+// With no choices set up it stays a free-text box.
+let EXTRA_TYPES = [];
+function extraParts(desc) {
+  const i = desc.lastIndexOf(' #');
+  return i < 0 ? { kind: '', num: '' } : { kind: desc.slice(0, i), num: desc.slice(i + 2) };
+}
+function extraComplete(desc) {
+  if (!EXTRA_TYPES.length) return !!desc.trim();
+  const p = extraParts(desc);
+  return !!(p.kind && p.num.trim());
+}
+function ExtraWhat({ value, onChange, style }) {
+  const look = style || { background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  if (!EXTRA_TYPES.length) {
+    return <input type="text" value={value} onChange={(e) => onChange(e.target.value)} placeholder="Job/crossing # or description" className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={look} />;
+  }
+  const { kind, num } = extraParts(value);
+  const put = (k, n) => onChange(k || n ? `${k} #${n}` : '');
+  return (
+    <div>
+      <select value={kind} onChange={(e) => put(e.target.value, num)} className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={look}>
+        <option value="">What was the job?</option>
+        {EXTRA_TYPES.map((x) => <option key={x} value={x}>{x}</option>)}
+      </select>
+      <input type="text" value={num} onChange={(e) => put(kind, e.target.value)} placeholder="Crossing #" className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={look} />
+    </div>
+  );
+}
+// Admin: the choices in that dropdown.
+function ExtraTypesEditor({ types, onSave }) {
+  const [draft, setDraft] = useState('');
+  const name = draft.trim();
+  return (
+    <div className="mb-4">
+      <p className="text-sm font-semibold mb-1">Extra-job choices</p>
+      <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>Operators pick one of these, then enter the crossing number and hours.</p>
+      {types.map((x) => (
+        <div key={x} className="rounded-lg px-3 py-2 mb-2 flex items-center justify-between text-sm" style={{ background: COLORS.surfaceRaised }}>
+          <span>{x}</span>
+          <button type="button" onClick={() => { if (confirm(`Remove "${x}" from the list?`)) onSave(types.filter((y) => y !== x)); }} style={{ color: '#E07A5F' }}>✕</button>
+        </div>
+      ))}
+      <div className="flex gap-2">
+        <TextInput value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="e.g. Build crossing" className="flex-1" />
+        <Btn disabled={!name || types.includes(name)} onClick={() => { onSave([...types, name]); setDraft(''); }}>Add</Btn>
+      </div>
+    </div>
+  );
+}
+
 // ---- Extra billable hours: buncher, skidder and cat operators must answer ---
 const EXTRA_ASK_TYPES = ['buncher', 'skidder', 'crawler'];
 const NO_EXTRA = { answer: '', added: [], desc: '', hours: '' };
@@ -6691,7 +6743,7 @@ function ExtraBillableAsk({ value, onChange, existing }) {
   const yes = existing.length > 0 || value.answer === 'yes';
   const box = { background: COLORS.surface, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
   const pick = (on) => ({ background: on ? COLORS.accent : COLORS.surface, color: on ? '#1B1F19' : COLORS.ink, border: `1px solid ${COLORS.line}` });
-  const canAdd = value.desc.trim() && parseFloat(value.hours) > 0;
+  const canAdd = extraComplete(value.desc) && parseFloat(value.hours) > 0;
   return (
     <div className="rounded-lg p-3 mb-4 text-left" style={{ background: COLORS.surfaceRaised, border: `2px solid ${COLORS.accent}` }}>
       <p className="text-sm font-semibold mb-2">Any extra billable hours today?</p>
@@ -6712,7 +6764,7 @@ function ExtraBillableAsk({ value, onChange, existing }) {
       ))}
       {yes && (
         <div className="mt-2">
-          <input type="text" value={value.desc} onChange={(e) => set({ desc: e.target.value })} placeholder="Job/crossing # or description" className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={box} />
+          <ExtraWhat value={value.desc} onChange={(desc) => set({ desc })} style={box} />
           <div className="flex gap-2">
             <input type="number" inputMode="decimal" value={value.hours} onChange={(e) => set({ hours: e.target.value })} placeholder="Hours" className="flex-1 rounded-lg px-3 py-2 text-sm" style={box} />
             <button type="button" disabled={!canAdd} onClick={() => set({ added: [...value.added, { id: uid(), desc: value.desc.trim(), hours: parseFloat(value.hours) }], desc: '', hours: '' })} className="rounded-lg px-4 py-2 text-sm font-semibold" style={{ ...pick(canAdd), opacity: canAdd ? 1 : 0.5 }}>Add</button>
@@ -9155,10 +9207,10 @@ function ExtraTasksEditor({ shift, onAdd, onRemove }) {
         </div>
       )}
       <div className="rounded-lg p-3" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
-        <TextInput value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Job/crossing # or description" className="mb-2" />
+        <ExtraWhat value={desc} onChange={setDesc} />
         <div className="flex gap-2">
           <TextInput type="number" inputMode="decimal" value={hours} onChange={(e) => setHours(e.target.value)} placeholder="Hours" className="flex-1" />
-          <Btn onClick={() => { onAdd(desc, hours); setDesc(''); setHours(''); }} disabled={!desc.trim() || !hours}>Add</Btn>
+          <Btn onClick={() => { onAdd(desc, hours); setDesc(''); setHours(''); }} disabled={!extraComplete(desc) || !hours}>Add</Btn>
         </div>
       </div>
     </Section>
@@ -16489,17 +16541,17 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
           </div>
         )}
         <div className="rounded-lg p-3" style={{ background: COLORS.surfaceRaised, border: `1px solid ${COLORS.line}` }}>
-          <TextInput value={newTaskDesc} onChange={(e) => setNewTaskDesc(e.target.value)} placeholder="Job/crossing # or description" className="mb-2" />
+          <ExtraWhat value={newTaskDesc} onChange={setNewTaskDesc} />
           <div className="flex gap-2">
             <TextInput type="number" inputMode="decimal" value={newTaskHours} onChange={(e) => setNewTaskHours(e.target.value)} placeholder="Hours" className="flex-1" />
             <Btn
               onClick={() => {
-                if (!newTaskDesc.trim() || !newTaskHours) return;
+                if (!extraComplete(newTaskDesc) || !newTaskHours) return;
                 setExtraTasks([...extraTasks, { id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) }]);
                 setNewTaskDesc('');
                 setNewTaskHours('');
               }}
-              disabled={!newTaskDesc.trim() || !newTaskHours}
+              disabled={!extraComplete(newTaskDesc) || !newTaskHours}
             >
               Add
             </Btn>
@@ -17195,6 +17247,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [editingDriverLogId, setEditingDriverLogId] = useState(null);
   const [driverLogWeekOffset, setDriverLogWeekOffset] = useState(0);
   const [productionSettings, setProductionSettings] = useState({ billingEmail: '', oilChangeIntervalHours: DEFAULT_OIL_CHANGE_INTERVAL_HOURS });
+  EXTRA_TYPES = (productionSettings && productionSettings.extraTypes) || [];
 
   useEffect(() => {
     const unsubscribe = firebase.auth().onAuthStateChanged((u) => {
@@ -27056,6 +27109,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           {/* ---- Production billing email ---- */}
           <div className="rounded-lg p-5" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
             <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Where the extra-tasks billing summary goes. It is sent automatically on the 1st and the 16th.</p>
+            <ExtraTypesEditor types={productionSettings.extraTypes || []} onSave={(extraTypes) => persistProductionSettings({ ...productionSettings, extraTypes })} />
             <BillingEmailEditor value={productionSettings.billingEmail} onSave={(email) => persistProductionSettings({ ...productionSettings, billingEmail: email })} />
             <BillingSendNow billingEmail={productionSettings.billingEmail} />
           </div>
@@ -32953,7 +33007,7 @@ function AddMissedDayForm({ askExtra, onSubmit, onSubmitProduction, onSubmitDay,
       }));
       // A half-typed extra task still counts if both boxes are filled.
       const taskList = [...extraTasks];
-      if (newTaskDesc.trim() && parseFloat(newTaskHours) > 0) taskList.push({ id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) });
+      if (extraComplete(newTaskDesc) && parseFloat(newTaskHours) > 0) taskList.push({ id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) });
       else if (newTaskDesc.trim() || newTaskHours) { setError('Extra task: put in both the description and the hours, then tap Add (or clear them).'); return; }
       if (askExtra && EXTRA_ASK_TYPES.includes(activeType) && taskList.length === 0 && !noExtra) { setError('Extra billable hours: add them, or tick "No extra billable hours".'); return; }
       onSubmitProduction(
@@ -33222,10 +33276,10 @@ function AddMissedDayForm({ askExtra, onSubmit, onSubmitProduction, onSubmitDay,
                   </div>
                 </div>
               ))}
-              <input type="text" value={newTaskDesc} onChange={(e) => setNewTaskDesc(e.target.value)} placeholder="Job/crossing # or description" className={fieldClass + ' mb-2'} style={fieldStyle} />
+              <ExtraWhat value={newTaskDesc} onChange={setNewTaskDesc} style={fieldStyle} />
               <div className="flex gap-2">
                 <input type="number" inputMode="decimal" value={newTaskHours} onChange={(e) => setNewTaskHours(e.target.value)} placeholder="Hours" className={fieldClass + ' flex-1'} style={fieldStyle} />
-                <button type="button" disabled={!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)} onClick={() => { setNoExtra(false); setExtraTasks((prev) => [...prev, { id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) }]); setNewTaskDesc(''); setNewTaskHours(''); }} className="px-4 rounded-lg text-sm font-medium" style={{ background: COLORS.accent, color: '#fff', opacity: (!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)) ? 0.4 : 1 }}>Add</button>
+                <button type="button" disabled={!extraComplete(newTaskDesc) || !(parseFloat(newTaskHours) > 0)} onClick={() => { setNoExtra(false); setExtraTasks((prev) => [...prev, { id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) }]); setNewTaskDesc(''); setNewTaskHours(''); }} className="px-4 rounded-lg text-sm font-medium" style={{ background: COLORS.accent, color: '#fff', opacity: (!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)) ? 0.4 : 1 }}>Add</button>
               </div>
               {askExtra && EXTRA_ASK_TYPES.includes(activeType) && extraTasks.length === 0 && (
                 <label className="flex items-center gap-2 text-sm mt-3">
