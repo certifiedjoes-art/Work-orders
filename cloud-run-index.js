@@ -172,6 +172,51 @@ function shiftEndDate(s) {
   if (isNaN(d)) return '';
   return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 }
+// ---- Ticket numbers -------------------------------------------------------
+// One number per person per day, kept in its own place (tickets/) so saved
+// timesheets are never rewritten. The web and iPhone apps use the same keys.
+let TICKETS = {};
+function ticketKey(name, date) {
+  return `${String(name || '').replace(/[.#$/\[\]]/g, '_')}|${date}`;
+}
+function ticketFor(name, date) {
+  const n = TICKETS[ticketKey(name, date)];
+  return n ? 'HC-' + String(n).padStart(5, '0') : '';
+}
+// Finished days that need a number, oldest first.
+function ticketDays(timesheets, shifts) {
+  const days = {};
+  const add = (name, date) => { if (name && date) days[ticketKey(name, date)] = date; };
+  Object.values(timesheets || {}).forEach((e) => { if (e && (e.clockOut || e.dayType)) add(e.mechanic, e.date); });
+  Object.values(shifts || {}).forEach((s) => { if (s && s.end) add(s.employee, shiftEndDate(s)); });
+  return Object.keys(days).sort((a, b) => days[a].localeCompare(days[b]) || a.localeCompare(b));
+}
+// Numbers any day that doesn't have one yet. Never changes a number already given.
+async function ensureTickets(timesheets, shifts) {
+  try {
+    const ref = admin.database().ref('tickets');
+    TICKETS = ((await ref.child('ids').once('value')).val()) || {};
+    const need = ticketDays(timesheets, shifts).filter((k) => !TICKETS[k]);
+    if (need.length === 0) return;
+    const res = await ref.transaction((t) => {
+      const next = t || {};
+      next.ids = next.ids || {};
+      next.last = next.last || 0;
+      need.forEach((k) => { if (!next.ids[k]) next.ids[k] = ++next.last; });
+      return next;
+    });
+    TICKETS = (res.snapshot.val() || {}).ids || {};
+  } catch (err) {
+    console.error('Ticket numbers failed:', err); // reports still go out
+  }
+}
+// The first numbering of everything already saved. Runs once.
+async function backfillTickets() {
+  const db = admin.database();
+  if ((await db.ref('tickets/last').once('value')).exists()) return;
+  const [ts, ps] = await Promise.all([db.ref('timesheetEntries').once('value'), db.ref('productionShiftRecords').once('value')]);
+  await ensureTickets(ts.val(), ps.val());
+}
 // CSV bytes with a UTF-8 BOM so Excel reads dashes/accents correctly instead of showing "â€”".
 function csvBuffer(csv) {
   return Buffer.from('﻿' + csv, 'utf8');
@@ -304,7 +349,7 @@ function productionSummaryXlsx(startStr, endStr, productionShifts, unitTypesMap)
 // gets a row instead of being left out entirely.
 function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTypesMap) {
   const rows = [
-    ['Person', 'Date', 'Clock In', 'Clock Out', 'Break Start', 'Break End', 'Worked Through Break', 'Paid Hours', 'Day', 'Jobs / Notes', 'Block(s)', 'Machine(s)', 'Production Hours', 'Production'],
+    ['Person', 'Date', 'Ticket #', 'Clock In', 'Clock Out', 'Break Start', 'Break End', 'Worked Through Break', 'Paid Hours', 'Day', 'Jobs / Notes', 'Block(s)', 'Machine(s)', 'Production Hours', 'Production'],
   ];
   const filteredEntries = Object.values(timesheets || {}).filter((e) => e.date && e.date >= startStr && e.date <= endStr);
   const filteredShifts = Object.values(productionShifts || {}).filter((s) => s.end && shiftEndDate(s) >= startStr && shiftEndDate(s) <= endStr);
@@ -343,6 +388,7 @@ function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTyp
     rows.push([
       day.name,
       day.date,
+      ticketFor(day.name, day.date),
       day.entries.map((e) => cookDayInfo(e) ? '' : fmtT(e.clockIn)).filter(Boolean).join(' / '),
       day.entries.map((e) => cookDayInfo(e) ? '' : fmtT(e.clockOut)).filter(Boolean).join(' / '),
       day.entries.map((e) => fmtT(e.lunchStart)).filter(Boolean).join(' / '),
@@ -358,7 +404,7 @@ function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTyp
     ]);
   });
   Object.keys(cookTotals).sort().filter((n) => cookTotals[n] > 0).forEach((n) => {
-    rows.push([n, 'Cook days (day rate) total:', '', '', '', '', '', '', String(cookTotals[n]), '', '', '', '', '']);
+    rows.push([n, 'Cook days (day rate) total:', '', '', '', '', '', '', '', String(cookTotals[n]), '', '', '', '', '']);
   });
   // One production total per person for the whole period, by tree type.
   const prodTotals = {};
@@ -382,7 +428,7 @@ function timesheetsToCsv(timesheets, startStr, endStr, productionShifts, unitTyp
     if (t.types.buncher) parts.push(`${t.trees} trees`);
     if (t.types.skidder || t.types.processor) parts.push(`${t.spruce} spruce`, `${t.aspen} aspen`);
     if (t.types.loader) parts.push(`${t.loads} loads`, `${t.piles} top piles`);
-    rows.push([n, 'Production total:', '', '', '', '', '', '', '', '', '', '', t.hours.toFixed(2), parts.join(', ')]);
+    rows.push([n, 'Production total:', '', '', '', '', '', '', '', '', '', '', '', t.hours.toFixed(2), parts.join(', ')]);
   });
   return toCsvRows(rows);
 }
@@ -417,7 +463,7 @@ function getBillingPeriod(now) {
 // closes out the sheet — so the email is readable at a glance even before
 // anyone opens the actual line items.
 function extraTaskBillingCsv(productionShifts, startStr, endStr) {
-  const rows = [['Employee', 'Date', 'Description', 'Hours']];
+  const rows = [['Employee', 'Date', 'Ticket #', 'Description', 'Hours']];
   const filteredShifts = Object.values(productionShifts || {}).filter(
     (s) => s.end && shiftEndDate(s) >= startStr && shiftEndDate(s) <= endStr && (s.extraTasks || []).length > 0
   );
@@ -438,17 +484,17 @@ function extraTaskBillingCsv(productionShifts, startStr, endStr) {
     if (tasks.length === 0) return;
     let subtotal = 0;
     tasks.forEach((t) => {
-      rows.push([name, t.date, t.desc, t.hours.toFixed(2)]);
+      rows.push([name, t.date, ticketFor(name, t.date), t.desc, t.hours.toFixed(2)]);
       subtotal += t.hours;
     });
-    rows.push(['', '', `${name} subtotal:`, subtotal.toFixed(2)]);
+    rows.push(['', '', '', `${name} subtotal:`, subtotal.toFixed(2)]);
     grandTotal += subtotal;
   });
 
   if (rows.length === 1) {
-    rows.push(['No extra/billable tasks logged this period.', '', '', '']);
+    rows.push(['No extra/billable tasks logged this period.', '', '', '', '']);
   } else {
-    rows.push(['', '', 'Total:', grandTotal.toFixed(2)]);
+    rows.push(['', '', '', 'Total:', grandTotal.toFixed(2)]);
   }
 
   return toCsvRows(rows);
@@ -515,7 +561,7 @@ function renderTimesheetPdf(PDFDocument, name, days, unitTypesMap) {
       if (!dry) {
         doc.font('Helvetica-Bold').fontSize(14).fillColor(INK).text(name, X, y, { width: 300, lineBreak: false });
         doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`${fmtLongDate(day.date)} · `, X, y + 17, { continued: true, lineBreak: false });
-        doc.font('Helvetica-Bold').fillColor(INK).text(`Unit ${units || '—'}`, { lineBreak: false });
+        doc.font('Helvetica-Bold').fillColor(INK).text(`Unit ${units || '—'}${ticketFor(day.name, day.date) ? `   Ticket ${ticketFor(day.name, day.date)}` : ''}`, { lineBreak: false });
         doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`${fmtT(first.start)} – ${fmtT(last.end)}`, X, y, { width: W, align: 'right', lineBreak: false });
         doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text(fmtHrsMin(totalH), X, y + 14, { width: W, align: 'right', lineBreak: false });
       }
@@ -834,6 +880,10 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     rows[monthTotalIdx].ot = Math.round(otTotal * 100) / 100;
     rows.forEach((r, i) => { while (r.length < 17) r.push(''); r.push(i === 0 ? 'Overtime hrs' : (r.ot != null ? r.ot : '')); });
 
+    // Ticket number beside the date (blank on rows without one). Done before the
+    // receipts are added so their columns don't move.
+    rows.forEach((r, i) => r.splice(1, 0, i === 0 ? 'Ticket #' : ticketFor(name, r[0])));
+
     // Receipts this person photographed for reimbursement, right under
     // their month total.
     const myReceipts = receiptsByMechanic[name] || [];
@@ -857,23 +907,23 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
     // Real numbers shown to two decimals, and live SUM formulas for the totals (so if the
     // bookkeeper edits a day, the totals follow). Row 1 is the header; day rows are 2..monthTotalIdx.
     for (let r = 1; r < monthTotalIdx; r++) {
-      const cell = ws[XLSX.utils.encode_cell({ r, c: 8 })];
+      const cell = ws[XLSX.utils.encode_cell({ r, c: 9 })];
       if (cell && cell.t === 'n') cell.z = '0.00';
     }
     const setSum = (r, c, col, value, fmt) => {
       ws[XLSX.utils.encode_cell({ r, c })] = { t: 'n', f: `SUM(${col}2:${col}${monthTotalIdx})`, v: value, z: fmt };
     };
-    setSum(monthTotalIdx, 8, 'I', Math.round(total * 100) / 100, '0.00');
-    setSum(monthTotalIdx, 17, 'R', Math.round(otTotal * 100) / 100, '0.00');
+    setSum(monthTotalIdx, 9, 'J', Math.round(total * 100) / 100, '0.00');
+    setSum(monthTotalIdx, 18, 'S', Math.round(otTotal * 100) / 100, '0.00');
     for (let r = 1; r < monthTotalIdx; r++) {
-      const c = ws[XLSX.utils.encode_cell({ r, c: 17 })];
+      const c = ws[XLSX.utils.encode_cell({ r, c: 18 })];
       if (c && c.t === 'n') c.z = '0.00';
     }
     if (prod.buncher || prod.sp || prod.loader) {
       const pr = monthTotalIdx + 1;
-      if (prod.buncher) setSum(pr, 11, 'L', prod.trees, '0');
-      if (prod.sp) { setSum(pr, 12, 'M', prod.spruce, '0'); setSum(pr, 13, 'N', prod.aspen, '0'); }
-      if (prod.loader) { setSum(pr, 14, 'O', prod.loads, '0'); setSum(pr, 15, 'P', prod.piles, '0'); }
+      if (prod.buncher) setSum(pr, 12, 'M', prod.trees, '0');
+      if (prod.sp) { setSum(pr, 13, 'N', prod.spruce, '0'); setSum(pr, 14, 'O', prod.aspen, '0'); }
+      if (prod.loader) { setSum(pr, 15, 'P', prod.loads, '0'); setSum(pr, 16, 'Q', prod.piles, '0'); }
     }
     if (totalOwedIdx >= 0) {
       for (let r = recFirstIdx; r <= recLastIdx; r++) {
@@ -889,7 +939,7 @@ function monthlySummaryXlsx(timesheets, productionShifts, unitTypesMap, receipts
       if (ws[ref] && r.photoUrl) ws[ref].l = { Target: r.photoUrl, Tooltip: 'Open receipt photo' };
     });
     ws['!cols'] = [
-      { wch: 12 }, { wch: 8 }, { wch: 10 }, { wch: 11 }, { wch: 11 },
+      { wch: 12 }, { wch: 11 }, { wch: 8 }, { wch: 10 }, { wch: 11 }, { wch: 11 },
       { wch: 11 }, { wch: 11 }, { wch: 10 }, { wch: 11 }, { wch: 10 }, { wch: 28 },
       { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }, { wch: 12 },
     ];
@@ -1473,6 +1523,7 @@ exports.weeklyBackupAndEmail = async (req, res) => {
           res.status(400).json({ error: 'No billing email saved yet' });
           return;
         }
+        await ensureTickets((await dbRef.ref('timesheetEntries').once('value')).val(), psSnap.val());
         const built = await buildBillingAttachments(psSnap.val(), utSnap.val(), body.startStr, body.endStr);
         await sendEmail({
           to: [billingEmail],
@@ -1510,6 +1561,7 @@ exports.weeklyBackupAndEmail = async (req, res) => {
           dbRef.ref('unitTypes').once('value'),
           dbRef.ref('receipts').once('value'),
         ]);
+        await ensureTickets(tsSnap.val(), psSnap.val());
         const { buffer } = monthlySummaryXlsx(tsSnap.val(), psSnap.val(), utSnap.val(), rcSnap.val(), {
           startStr: body.startStr,
           endStr: body.endStr,
@@ -1970,6 +2022,7 @@ if (body.mode === 'samsaraStats') {
 
   if (mode === 'recordTracks') {
     try {
+      await backfillTickets().catch((e) => console.error('Ticket backfill failed:', e));
       const r = await recordOpenTracks();
       res.status(200).send(`Track recorder — ${r.open} open track(s), added a point to ${r.added}.`);
     } catch (err) {
@@ -2037,6 +2090,7 @@ if (body.mode === 'samsaraStats') {
     const db = admin.database();
     const fullSnapshot = await db.ref('/').once('value');
     const fullData = fullSnapshot.val() || {};
+    await ensureTickets(fullData.timesheetEntries, fullData.productionShiftRecords);
     const settings = fullData.timesheetSettings || {};
     const dateStr = edmontonDateStr(new Date());
 

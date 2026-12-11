@@ -159,7 +159,7 @@
     try { camp = localStorage.getItem('lowDataMode') === '1'; } catch (e) { /* ignore */ }
     if (!camp || !window.firebase || !firebase.database || !firebase.database.Query) return;
     var ALLOWED = { '': 1, 'meta': 1, 'admins': 1, 'roles': 1, 'boardAccess': 1, 'unitAssignments': 1, 'altUnitAssignments': 1, 'unitTypes': 1, 'blocks': 1,
-      'productionShiftRecords': 1, 'productionTimesheetSettings': 1, 'timesheetEntries': 1, 'timesheetApprovals': 1, 'timesheetSettings': 1,
+      'tickets': 1, 'productionShiftRecords': 1, 'productionTimesheetSettings': 1, 'timesheetEntries': 1, 'timesheetApprovals': 1, 'timesheetSettings': 1,
       'authMigrated': 1, 'mechanicEmails': 1, 'pins': 1, '.info': 1, 'mapSettings': 0 };
     var origOn = firebase.database.Query.prototype.on;
     firebase.database.Query.prototype.on = function (eventType, cb, a, b) {
@@ -2740,8 +2740,9 @@ function BankedHoursCard({ shifts, onAdd }) {
   );
 }
 
-function StaleShiftBox({ startIso, title, onSave }) {
+function StaleShiftBox({ startIso, title, onSave, extraAsk, shift }) {
   const [val, setVal] = React.useState('');
+  const [extra, setExtra] = React.useState(NO_EXTRA);
   const pad = (n) => String(n).padStart(2, '0');
   const toLocalInput = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
   const save = async () => {
@@ -2749,7 +2750,8 @@ function StaleShiftBox({ startIso, title, onSave }) {
     const endMs = new Date(val).getTime();
     if (isNaN(endMs) || endMs <= new Date(startIso).getTime()) { alert('The finish time has to be after you started.'); return; }
     if (endMs > Date.now() + 60000) { alert("That time hasn't happened yet."); return; }
-    await onSave(new Date(endMs).toISOString());
+    if (extraAsk && !extraAnswered(extra, extraAsk)) { alert('Answer the extra billable hours question first. If you typed a job, tap Add.'); return; }
+    await onSave(new Date(endMs).toISOString(), extraAsk ? extraPatch(shift, extra, extraAsk) : {});
     setVal('');
   };
   return (
@@ -2757,6 +2759,7 @@ function StaleShiftBox({ startIso, title, onSave }) {
       <p className="text-sm font-semibold mb-1">⚠ {title}</p>
       <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>You clocked in on {fmtDate(startIso)} at {fmtTime(startIso)} and it was never ended. Enter when you actually finished that shift, then clock in for today.</p>
       <input type="datetime-local" value={val} min={toLocalInput(startIso)} max={toLocalInput(new Date().toISOString())} onChange={(e) => setVal(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm font-mono mb-3" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+      {extraAsk && <ExtraBillableAsk value={extra} onChange={setExtra} existing={extraAsk} />}
       <Btn onClick={save}>Save finish time</Btn>
     </div>
   );
@@ -3443,7 +3446,7 @@ function ClockOutReviewOverlay({ show, openEntry, skippedLunch, mechanic, onConf
   );
 }
 
-function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onConfirm, onCancel, isSwitch }) {
+function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onConfirm, onCancel, isSwitch, askExtra, dayTasks }) {
   const savedSignature = mechanic ? localStorage.getItem('savedSignature_' + mechanic) : null;
   const [signature, setSignature] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -3452,8 +3455,10 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
   // Doesn't apply to a same-day machine switch, so it's hidden then.
   const [fixingDate, setFixingDate] = useState(false);
   const [clockOutDate, setClockOutDate] = useState(() => localDateStr());
+  const [extra, setExtra] = useState(NO_EXTRA);
   useEffect(() => {
     if (show) {
+      setExtra(NO_EXTRA);
       setSubmitting(false);
       setFixingDate(false);
       setClockOutDate(localDateStr());
@@ -3528,16 +3533,18 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
             <span className="font-bold" style={{ color: COLORS.accent }}>{fmtHours(previewHours)}</span>
           </div>
         </div>
+        {askExtra && !isSwitch && <ExtraBillableAsk value={extra} onChange={setExtra} existing={dayTasks} />}
         <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>Sign below to confirm this is accurate:</p>
         <SignaturePad onChange={setSignature} savedSignature={savedSignature} />
+        {askExtra && !isSwitch && !extraAnswered(extra, dayTasks) && <p className="text-xs mt-3 font-semibold" style={{ color: '#E5A93B' }}>Answer the extra billable hours question to clock out.</p>}
         <div className="flex flex-col gap-2 mt-5">
           <Btn
             onClick={async () => {
               setSubmitting(true);
               if (mechanic && signature) localStorage.setItem('savedSignature_' + mechanic, signature);
-              await onConfirm(signature, fixingDate && !isSwitch ? effectiveEnd : null);
+              await onConfirm(signature, fixingDate && !isSwitch ? effectiveEnd : null, askExtra && !isSwitch ? extraPatch(shift, extra, dayTasks) : null);
             }}
-            disabled={!signature || submitting}
+            disabled={!signature || submitting || (askExtra && !isSwitch && !extraAnswered(extra, dayTasks))}
           >
             {submitting ? '…' : (isSwitch ? 'Confirm & switch' : 'Confirm & clock out')}
           </Btn>
@@ -6643,6 +6650,78 @@ function orderedStretchTimes(dateStr, times) {
     prev = t;
     return `${day}T${t}`;
   });
+}
+
+// ---- Ticket numbers: one per person per day --------------------------------
+// Kept in tickets/ so saved timesheets are never rewritten. The server and the
+// iPhone app build the same keys.
+let TICKETS = {};
+function ticketKey(name, date) {
+  return `${String(name || '').replace(/[.#$/\[\]]/g, '_')}|${date}`;
+}
+function ticketLabel(name, date) {
+  const n = TICKETS[ticketKey(name, date)];
+  return n ? 'HC-' + String(n).padStart(5, '0') : '';
+}
+function shiftTicket(s) { return s && s.end ? ticketLabel(s.employee, localDateFromIso(s.end)) : ''; }
+function entryTicket(e) { return e ? ticketLabel(e.mechanic, e.date) : ''; }
+// Finished days with no number yet, oldest first.
+function daysNeedingTickets(timesheets, shifts) {
+  const days = {};
+  const add = (name, date) => { if (name && date && !TICKETS[ticketKey(name, date)]) days[ticketKey(name, date)] = date; };
+  (timesheets || []).forEach((e) => { if (e && (e.clockOut || e.dayType)) add(e.mechanic, e.date); });
+  (shifts || []).forEach((x) => { if (x && x.end) add(x.employee, localDateFromIso(x.end)); });
+  return Object.keys(days).sort((a, b) => days[a].localeCompare(days[b]) || a.localeCompare(b));
+}
+// ---- Extra billable hours: buncher, skidder and cat operators must answer ---
+const EXTRA_ASK_TYPES = ['buncher', 'skidder', 'crawler'];
+const NO_EXTRA = { answer: '', added: [], desc: '', hours: '' };
+function extraAnswered(v, existing) {
+  if (v.desc.trim() || v.hours) return false; // half-typed job
+  if (existing.length) return true;
+  return v.answer === 'no' || (v.answer === 'yes' && v.added.length > 0);
+}
+// What to save on the shift once answered.
+function extraPatch(shift, v, existing) {
+  if (v.added.length) return { extraTasks: [...(shift.extraTasks || []), ...v.added], extraAnswer: 'yes' };
+  return { extraAnswer: existing.length ? 'yes' : 'no' };
+}
+function ExtraBillableAsk({ value, onChange, existing }) {
+  const set = (patch) => onChange({ ...value, ...patch });
+  const yes = existing.length > 0 || value.answer === 'yes';
+  const box = { background: COLORS.surface, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  const pick = (on) => ({ background: on ? COLORS.accent : COLORS.surface, color: on ? '#1B1F19' : COLORS.ink, border: `1px solid ${COLORS.line}` });
+  const canAdd = value.desc.trim() && parseFloat(value.hours) > 0;
+  return (
+    <div className="rounded-lg p-3 mb-4 text-left" style={{ background: COLORS.surfaceRaised, border: `2px solid ${COLORS.accent}` }}>
+      <p className="text-sm font-semibold mb-2">Any extra billable hours today?</p>
+      {existing.length === 0 && (
+        <div className="grid grid-cols-2 gap-2 mb-2">
+          <button type="button" onClick={() => set({ answer: 'no', added: [], desc: '', hours: '' })} className="rounded-lg py-3 text-sm font-semibold" style={pick(value.answer === 'no')}>No extra hours</button>
+          <button type="button" onClick={() => set({ answer: 'yes' })} className="rounded-lg py-3 text-sm font-semibold" style={pick(value.answer === 'yes')}>Yes</button>
+        </div>
+      )}
+      {existing.map((x) => (
+        <p key={x.id} className="text-sm mb-1">✓ {x.desc} — {x.hours}h</p>
+      ))}
+      {value.added.map((x) => (
+        <div key={x.id} className="flex justify-between text-sm mb-1">
+          <span>✓ {x.desc} — {x.hours}h</span>
+          <button type="button" onClick={() => set({ added: value.added.filter((y) => y.id !== x.id) })} style={{ color: '#E07A5F' }}>✕</button>
+        </div>
+      ))}
+      {yes && (
+        <div className="mt-2">
+          <input type="text" value={value.desc} onChange={(e) => set({ desc: e.target.value })} placeholder="Job/crossing # or description" className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={box} />
+          <div className="flex gap-2">
+            <input type="number" inputMode="decimal" value={value.hours} onChange={(e) => set({ hours: e.target.value })} placeholder="Hours" className="flex-1 rounded-lg px-3 py-2 text-sm" style={box} />
+            <button type="button" disabled={!canAdd} onClick={() => set({ added: [...value.added, { id: uid(), desc: value.desc.trim(), hours: parseFloat(value.hours) }], desc: '', hours: '' })} className="rounded-lg px-4 py-2 text-sm font-semibold" style={{ ...pick(canAdd), opacity: canAdd ? 1 : 0.5 }}>Add</button>
+          </div>
+          <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>Tap Add for each job. You can add more than one.</p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function resolveMissedDayTimes(date, startTime, endTime, lunchStartTime, lunchEndTime) {
@@ -11226,7 +11305,7 @@ function ProductionShiftHistory({ shifts, editingId, onEdit, onCancelEdit, onSav
           <span style={{ color: COLORS.inkDim }}>{fmtTime(s.start)}–{fmtTime(s.end)}</span>
         </div>
         <div className="flex justify-between items-center mt-1">
-          <span className="text-xs" style={{ color: COLORS.inkDim }}>{s.block ? `Block ${s.block}` : ''}</span>
+          <span className="text-xs" style={{ color: COLORS.inkDim }}>{[shiftTicket(s), s.block ? `Block ${s.block}` : ''].filter(Boolean).join(' · ')}</span>
           <span className="text-xs font-mono" style={{ color: COLORS.accent }}>{fmtHours(shiftTotalHours(s))}</span>
         </div>
         {machineType(s.machine, unitTypes) === 'fuel' && s.fuelLog && Object.keys(s.fuelLog).length > 0 && (
@@ -15985,7 +16064,7 @@ function PrintableProductionShift({ shift, unitTypes }) {
       <div className="flex items-start justify-between mb-3">
         <div>
           <p style={{ fontWeight: 700, fontSize: 16 }}>{shift.employee}</p>
-          <p style={{ fontSize: 12, color: '#555' }}>{fmtDate(shift.start || shift.end)} · {shift.machine}{!shift.end ? ' · Still open' : ''}</p>
+          <p style={{ fontSize: 12, color: '#555' }}>{fmtDate(shift.start || shift.end)} · {shift.machine}{!shift.end ? ' · Still open' : ''}{shiftTicket(shift) ? ` · Ticket ${shiftTicket(shift)}` : ''}</p>
           {shift.groupId && (shift.switchedFrom || shift.switchedTo) && (
             <p style={{ fontSize: 11, color: '#555' }}>Part of a day on more than one machine{shift.switchedFrom ? ` · switched from ${shift.switchedFrom}` : ''}{shift.switchedTo ? ` · then switched to ${shift.switchedTo}` : ''}</p>
           )}
@@ -16249,7 +16328,7 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
   return (
     <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
       <div className="flex items-center justify-between mb-3 no-print">
-        <p className="font-display font-semibold">{fmtDate(shift.start)} — {shift.machine}</p>
+        <p className="font-display font-semibold">{fmtDate(shift.start)} — {shift.machine}{shiftTicket(shift) ? ` · ${shiftTicket(shift)}` : ''}</p>
         {isAdmin && (
           <button
             onClick={() => window.print()}
@@ -18216,6 +18295,24 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     })();
     return () => { if (on) ref.off('value', on); };
   }, [isLowData() ? currentMechanic : null]);
+
+  const [tickets, setTickets] = useState(null);
+  useEffect(() => {
+    const ref = firebase.database().ref('tickets');
+    const on = ref.on('value', (snap) => { const v = snap.val() || {}; TICKETS = v.ids || {}; setTickets(v); });
+    return () => ref.off('value', on);
+  }, []);
+  useEffect(() => {
+    if (!tickets || !tickets.last) return;
+    const need = daysNeedingTickets(timesheets, productionShifts);
+    if (!need.length) return;
+    firebase.database().ref('tickets').transaction((t) => {
+      if (!t) return t;
+      t.ids = t.ids || {};
+      need.forEach((k) => { if (!t.ids[k]) t.ids[k] = ++t.last; });
+      return t;
+    }, undefined, false);
+  }, [tickets, timesheets, productionShifts]);
 
   useEffect(() => {
     const ref = firebase.database().ref('productionTimesheetSettings');
@@ -21729,6 +21826,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     await patchOneProductionShift(openProductionShift.id, patch);
   };
 
+  // Today's stretches of one shift (machine and block switches share a groupId).
+  const dayStretches = (shift) => (!shift ? [] : [shift, ...productionShifts.filter((x) => shift.groupId && x.groupId === shift.groupId && x.id !== shift.id && x.employee === shift.employee)]);
+  const needsExtraAnswer = (shift) => dayStretches(shift).some((x) => EXTRA_ASK_TYPES.includes(machineType(x.machine, unitTypes)));
+  const dayExtraTasks = (shift) => dayStretches(shift).flatMap((x) => x.extraTasks || []);
   const attemptProductionClockOut = async () => {
     if (!openProductionShift) return;
     const shiftType = machineType(openProductionShift.machine, unitTypes);
@@ -21786,13 +21887,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     attempt(2);
   };
 
-  const confirmProductionClockOut = async (signatureDataUrl, endOverride) => {
+  const confirmProductionClockOut = async (signatureDataUrl, endOverride, extraFields) => {
     const endIso = endOverride || new Date().toISOString();
     const signedIso = new Date().toISOString();
     // A back-dated clock-out ("forgot to clock out yesterday") can't use
     // today's reading — hours stay as typed in that case.
     const hoursPatch = endOverride ? {} : await autoEndHoursPatch(openProductionShift);
-    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso, productionShifts), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch });
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso, productionShifts), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch, ...(extraFields || {}) });
     // Earlier stretches of the same day (quick switches) get this same signature, so the whole day is signed.
     if (openProductionShift && openProductionShift.groupId) {
       const gid = openProductionShift.groupId;
@@ -24138,6 +24239,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       unitTypesMap: unitTypes,
       unitOptions: groupedUnitOptions(),
       blocks,
+      askExtra: true,
       onSubmitProduction: async (employeeName, date, startLocal, endLocal, machine, block, numbers, setError, downtimes, extraTasks, segments) => {
         if (!endLocal) { setError('Put in the time you finished too.'); return; }
         if (isDayLocked(date)) { setError("That day is locked (more than 7 days ago) — ask admin to add this one for you."); return; }
@@ -24558,7 +24660,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             <StaleShiftBox
               startIso={openProductionShift.start}
               title={'You never ended your shift on ' + fmtDate(openProductionShift.start)}
-              onSave={async (iso) => {
+              shift={openProductionShift}
+              extraAsk={needsExtraAnswer(openProductionShift) ? dayExtraTasks(openProductionShift) : null}
+              onSave={async (iso, extraFields) => {
                 const blank = blankProductionFields(openProductionShift, unitTypes);
                 if (blank.length) { alert(productionNumbersMessage(blank)); return; }
                 if (!(await checkClockInMatchesLog(openProductionShift))) return;
@@ -24566,7 +24670,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   alert(`That's more than ${SHIFT_MAX_HOURS} hours. Timesheets can't go over ${SHIFT_MAX_HOURS} hours, so enter the time you actually finished.`);
                   return;
                 }
-                await patchOneProductionShift(openProductionShift.id, { end: iso });
+                await patchOneProductionShift(openProductionShift.id, { end: iso, ...extraFields });
                 if (TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) await endMachineTrack('productionShift', openProductionShift.id);
               }}
             />
@@ -24794,6 +24898,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           )}
 
           <ProductionClockOutReviewOverlay
+            askExtra={needsExtraAnswer(openProductionShift)}
+            dayTasks={dayExtraTasks(openProductionShift)}
             show={showProductionClockOutReview}
             shift={openProductionShift}
             mechanic={currentMechanic}
@@ -31991,7 +32097,7 @@ function PrintableTimesheetEntry({ entry }) {
       <div className="flex items-start justify-between mb-3">
         <div>
           <p style={{ fontWeight: 700, fontSize: 16 }}>{entry.mechanic}</p>
-          <p style={{ fontSize: 12, color: '#555' }}>{fmtDate(entry.date)}</p>
+          <p style={{ fontSize: 12, color: '#555' }}>{fmtDate(entry.date)}{entryTicket(entry) ? ` · Ticket ${entryTicket(entry)}` : ''}</p>
         </div>
         {entry.clockOut && (
           <div style={{ fontSize: 12, textAlign: 'right', color: '#555' }}>
@@ -32112,6 +32218,7 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
           <button onClick={onEdit} className="text-xs underline" style={{ color: COLORS.accent }}>Edit</button>
         </div>
       </div>
+      {shiftTicket(shift) && <p className="text-xs font-mono mb-2" style={{ color: COLORS.inkDim }}>Ticket {shiftTicket(shift)}</p>}
       <div className="flex flex-wrap gap-4 text-xs font-mono mb-1" style={{ color: COLORS.inkDim }}>
         <span>In {fmtTime(shift.start)}</span>
         <span>Out {shift.end ? fmtTime(shift.end) : '—'}</span>
@@ -32234,7 +32341,7 @@ function CookDayCard({ entry, locked, canEdit, isEditing, onEdit, onCancelEdit, 
   if (isEditing) {
     return (
       <div className="rounded-lg p-5" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
-        <p className="font-display font-semibold mb-3">{fmtDate(entry.date)} · 🍳 Cook day</p>
+        <p className="font-display font-semibold mb-3">{fmtDate(entry.date)} · 🍳 Cook day{entryTicket(entry) ? ` · ${entryTicket(entry)}` : ''}</p>
         {isAdmin && (
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm font-mono mb-3" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
         )}
@@ -32265,7 +32372,7 @@ function CookDayCard({ entry, locked, canEdit, isEditing, onEdit, onCancelEdit, 
   return (
     <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
       <div className="flex items-center justify-between mb-2">
-        <span className="font-display font-semibold">{fmtDate(entry.date)}</span>
+        <span className="font-display font-semibold">{entryTicket(entry) ? `${entryTicket(entry)} · ` : ''}{fmtDate(entry.date)}</span>
         {!canEdit ? (
           <span className="text-xs" style={{ color: COLORS.line }}>Ask admin to fix a mistake</span>
         ) : locked ? (
@@ -32322,7 +32429,7 @@ function TimesheetEntryCardInner({ entry, locked, canEdit, isEditing, onEdit, on
   if (isEditing) {
     return (
       <div className="rounded-lg p-5" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
-        <p className="font-display font-semibold mb-4">{fmtDate(entry.date)}</p>
+        <p className="font-display font-semibold mb-4">{fmtDate(entry.date)}{entryTicket(entry) ? ` · ${entryTicket(entry)}` : ''}</p>
         {/* Stacked full-width for admins (who also get a date picker on
             each row) instead of squeezed into a 2-column grid — a date
             input needs real room to show "Sep 26, 2026" without
@@ -32403,7 +32510,7 @@ function TimesheetEntryCardInner({ entry, locked, canEdit, isEditing, onEdit, on
   return (
     <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
       <div className="flex items-center justify-between mb-2">
-        <span className="font-display font-semibold">{fmtDate(entry.date)}</span>
+        <span className="font-display font-semibold">{fmtDate(entry.date)}{entryTicket(entry) ? ` · ${entryTicket(entry)}` : ''}</span>
         <div className="flex items-center gap-3">
           {isAdmin && (
             <button onClick={() => window.print()} className="text-xs underline" style={{ color: COLORS.inkDim }}>🖨️ Print</button>
@@ -32751,7 +32858,7 @@ function BlockPicker({ value, onChange, blocks, noneLabel, className, style }) {
   );
 }
 
-function AddMissedDayForm({ onSubmit, onSubmitProduction, onSubmitDay, onCancel, mechanics, groupedEmployeeOptions, jobTypeFor, assignedUnitFor, unitTypesMap, unitOptions, blocks, defaultMechanic, t }) {
+function AddMissedDayForm({ askExtra, onSubmit, onSubmitProduction, onSubmitDay, onCancel, mechanics, groupedEmployeeOptions, jobTypeFor, assignedUnitFor, unitTypesMap, unitOptions, blocks, defaultMechanic, t }) {
   const tr = t || ((k) => translations.en[k] || k);
   const initialPerson = defaultMechanic || (mechanics && mechanics[0]) || (groupedEmployeeOptions && groupedEmployeeOptions[0] && groupedEmployeeOptions[0].names[0]) || '';
   const [mechanic, setMechanic] = useState(initialPerson);
@@ -32778,6 +32885,7 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onSubmitDay, onCancel,
   const [extraTasks, setExtraTasks] = useState([]);
   const [newTaskDesc, setNewTaskDesc] = useState('');
   const [newTaskHours, setNewTaskHours] = useState('');
+  const [noExtra, setNoExtra] = useState(false);
   const setDown = (i, patch) => setDowntimes((prev) => prev.map((d, k) => (k === i ? { ...d, ...patch } : d)));
   // '' = their usual machine (production) / nothing (everyone else).
   const [machineChoice, setMachineChoice] = useState('');
@@ -32847,6 +32955,7 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onSubmitDay, onCancel,
       const taskList = [...extraTasks];
       if (newTaskDesc.trim() && parseFloat(newTaskHours) > 0) taskList.push({ id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) });
       else if (newTaskDesc.trim() || newTaskHours) { setError('Extra task: put in both the description and the hours, then tap Add (or clear them).'); return; }
+      if (askExtra && EXTRA_ASK_TYPES.includes(activeType) && taskList.length === 0 && !noExtra) { setError('Extra billable hours: add them, or tick "No extra billable hours".'); return; }
       onSubmitProduction(
         mechanic,
         date,
@@ -33116,8 +33225,14 @@ function AddMissedDayForm({ onSubmit, onSubmitProduction, onSubmitDay, onCancel,
               <input type="text" value={newTaskDesc} onChange={(e) => setNewTaskDesc(e.target.value)} placeholder="Job/crossing # or description" className={fieldClass + ' mb-2'} style={fieldStyle} />
               <div className="flex gap-2">
                 <input type="number" inputMode="decimal" value={newTaskHours} onChange={(e) => setNewTaskHours(e.target.value)} placeholder="Hours" className={fieldClass + ' flex-1'} style={fieldStyle} />
-                <button type="button" disabled={!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)} onClick={() => { setExtraTasks((prev) => [...prev, { id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) }]); setNewTaskDesc(''); setNewTaskHours(''); }} className="px-4 rounded-lg text-sm font-medium" style={{ background: COLORS.accent, color: '#fff', opacity: (!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)) ? 0.4 : 1 }}>Add</button>
+                <button type="button" disabled={!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)} onClick={() => { setNoExtra(false); setExtraTasks((prev) => [...prev, { id: uid(), desc: newTaskDesc.trim(), hours: parseFloat(newTaskHours) }]); setNewTaskDesc(''); setNewTaskHours(''); }} className="px-4 rounded-lg text-sm font-medium" style={{ background: COLORS.accent, color: '#fff', opacity: (!newTaskDesc.trim() || !(parseFloat(newTaskHours) > 0)) ? 0.4 : 1 }}>Add</button>
               </div>
+              {askExtra && EXTRA_ASK_TYPES.includes(activeType) && extraTasks.length === 0 && (
+                <label className="flex items-center gap-2 text-sm mt-3">
+                  <input type="checkbox" checked={noExtra} onChange={(e) => setNoExtra(e.target.checked)} />
+                  No extra billable hours
+                </label>
+              )}
             </div>
           </React.Fragment>
         ) : (
