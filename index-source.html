@@ -3752,6 +3752,44 @@ function haversineLineLength(points, unit) {
   return unit === 'feet' ? totalMeters * 3.28084 : totalMeters;
 }
 
+// Real-world area of a shape drawn on a calibrated map, in square meters.
+// Corners are turned into real GPS positions, flattened onto a local
+// meters grid, then run through the shoelace formula. null when the map
+// isn't calibrated or there are fewer than 3 corners.
+function realPolygonAreaM2(map, points) {
+  if (!isMapGeoreferenced(map) || !points || points.length < 3) return null;
+  const ll = [];
+  for (const p of points) {
+    const g = pixelToLatLng(map, p.x, p.y);
+    if (!g) return null;
+    ll.push(g);
+  }
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const lat0 = ll.reduce((sum, g) => sum + g.lat, 0) / ll.length;
+  const kx = R * Math.cos(toRad(lat0)) * (Math.PI / 180);
+  const ky = R * (Math.PI / 180);
+  const pts = ll.map((g) => ({ x: (g.lng - ll[0].lng) * kx, y: (g.lat - ll[0].lat) * ky }));
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) / 2;
+}
+const AREA_UNITS = [
+  { key: 'ha', label: 'Hectares', short: 'ha', perM2: 0.0001, digits: 2 },
+  { key: 'ac', label: 'Acres', short: 'ac', perM2: 0.000247105381, digits: 2 },
+  { key: 'sqm', label: 'Sq meters', short: 'm²', perM2: 1, digits: 0 },
+  { key: 'sqft', label: 'Sq feet', short: 'ft²', perM2: 10.7639104, digits: 0 },
+  { key: 'sqyd', label: 'Sq yards', short: 'yd²', perM2: 1.19599005, digits: 0 },
+];
+function formatArea(m2, unitKey) {
+  const u = AREA_UNITS.find((x) => x.key === unitKey) || AREA_UNITS[0];
+  return `${(m2 * u.perM2).toLocaleString(undefined, { minimumFractionDigits: u.digits, maximumFractionDigits: u.digits })} ${u.short}`;
+}
+
 // Renders an uploaded PDF's first page to a PNG blob, client-side, via
 // PDF.js — the browser can't display a PDF as an <img>, so this is what
 // turns it into something MapCanvas can actually use as a background.
@@ -4225,7 +4263,7 @@ const GestureMapViewport = React.forwardRef(function GestureMapViewport({ childr
 // page being scaled to fit the screen.
 function MapCanvas({
   viewBoxWidth, viewBoxHeight, backgroundImageUrl, onBackgroundError,
-  pinsToShow, linesToShow, placingPin, measureMode, pencilMode, drawingPoints, drawingStrokes, trackingLine,
+  pinsToShow, linesToShow, placingPin, measureMode, areaMode, pencilMode, drawingPoints, drawingStrokes, trackingLine,
   calibrating, refPoints, livePositions, liveTrails, myPosition,
   onMapTap, onFreehandStart, onFreehandPoint, onFreehandEnd, onFreehandCancel, onPinTap, onLineTap, onLiveTap, onTrailTap, idleStops, onIdleTap,
 
@@ -4430,6 +4468,17 @@ function MapCanvas({
 
       {(measureMode || pencilMode || trackingLine) && drawingPoints && drawingPoints.length > 0 && (
         <g style={{ pointerEvents: 'none' }}>
+          {measureMode && areaMode && drawingPoints.length >= 3 && (
+            <polygon
+              points={drawingPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+              fill={COLORS.accent}
+              fillOpacity="0.22"
+              stroke={COLORS.accent}
+              strokeWidth="2"
+              strokeDasharray="6 4"
+              strokeLinejoin="round"
+            />
+          )}
           <polyline
             points={drawingPoints.map((p) => `${p.x},${p.y}`).join(' ')}
             fill="none"
@@ -17152,6 +17201,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [viewingPinId, setViewingPinId] = useState(null);
   const [mapLines, setMapLines] = useState(() => cacheGet('mapLines', [])); // [{id, mapId, type, note, points: [{x,y}...], length, addedBy, isPublic, time}]
   const [measureMode, setMeasureMode] = useState(false); // tap-to-vertex "Draw & Measure" mode
+  const [measureKind, setMeasureKind] = useState('line'); // while measureMode is on: 'line' = Draw & Measure, 'area' = Measure area
+  const [areaUnit, setAreaUnit] = useState(() => cacheGet('areaUnit', 'ha')); // this device only
   const [pencilMode, setPencilMode] = useState(false); // freehand drag-to-draw mode
   const [oilExpandedUnit, setOilExpandedUnit] = useState(null);
   const [showOilNoData, setShowOilNoData] = useState(false);
@@ -20653,6 +20704,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   const moveMapToFolder = async (mapId, folderId) => {
     await patchOneMap(mapId, { folderId: folderId || null });
+  };
+
+  const setAreaUnitPref = (unit) => {
+    setAreaUnit(unit);
+    cacheSet('areaUnit', unit);
   };
 
   const setMapUnitPref = async (unit) => {
@@ -27727,6 +27783,14 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       return `${lineLength(points).toFixed(0)} map units (calibrate this map for real measurements)`;
     };
 
+    const formatAreaLabel = (points) => {
+      if (!points || points.length < 3) return 'tap at least 3 corners';
+      const m2 = realPolygonAreaM2(currentMap, points);
+      if (m2 === null) return 'calibrate this map for real measurements';
+      const perimeter = realLineLength(currentMap, [...points, points[0]], mapUnit);
+      return `${formatArea(m2, areaUnit)}${perimeter !== null ? ` · edge ${perimeter.toFixed(0)} ${mapUnit === 'feet' ? 'ft' : 'm'}` : ''}`;
+    };
+
     const currentMapMyPosition = (currentMap && currentMapGeoreferenced && myLiveLocation)
       ? (() => {
           const px = latLngToPixel(currentMap, myLiveLocation.lat, myLiveLocation.lng);
@@ -27831,6 +27895,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   linesToShow={mapLines.filter((l) => l.mapId === currentMap.id && canSeeLine(l))}
                   placingPin={placingPin}
                   measureMode={measureMode}
+                  areaMode={measureMode && measureKind === 'area'}
                   pencilMode={pencilMode}
                   drawingPoints={personalTrackingOn && !measureMode && !pencilMode ? personalTrackPreviewPoints : linePoints}
                   trackingLine={personalTrackingOn}
@@ -27921,7 +27986,39 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     Tap a spot you know the real coordinates of — point {calibrationPointIndex + 1} of 2. Pick two points far apart for the best accuracy.
                   </p>
                 )}
-                {measureMode && (
+                {measureMode && measureKind === 'area' && (
+                  <div className="mb-2 rounded-lg py-1.5 px-2" style={{ background: 'rgba(27,31,25,0.85)' }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs" style={{ color: COLORS.accent }}>
+                        {linePoints.length === 0
+                          ? 'Tap each corner of the area'
+                          : `${linePoints.length} point${linePoints.length === 1 ? '' : 's'} · ${formatAreaLabel(linePoints)}`}
+                      </p>
+                      <div className="flex gap-3">
+                        {linePoints.length > 0 && (
+                          <button onClick={() => setLinePoints((pts) => pts.slice(0, -1))} className="text-xs underline" style={{ color: COLORS.inkDim }}>Undo point</button>
+                        )}
+                        {linePoints.length > 0 && (
+                          <button onClick={() => setLinePoints([])} className="text-xs underline" style={{ color: COLORS.inkDim }}>Clear</button>
+                        )}
+                        <button onClick={() => { setMeasureMode(false); setLinePoints([]); }} className="text-xs font-semibold underline" style={{ color: COLORS.accent }}>Done</button>
+                      </div>
+                    </div>
+                    <div className="flex gap-1.5 mt-1.5">
+                      {AREA_UNITS.map((u) => (
+                        <button
+                          key={u.key}
+                          onClick={() => setAreaUnitPref(u.key)}
+                          className="flex-1 rounded-md py-1 text-xs font-semibold"
+                          style={{ background: areaUnit === u.key ? COLORS.accent : COLORS.surfaceRaised, color: areaUnit === u.key ? COLORS.ink2 : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                        >
+                          {u.short}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {measureMode && measureKind !== 'area' && (
                   <div className="flex items-center justify-between mb-2 gap-2 rounded-lg py-1.5 px-2" style={{ background: 'rgba(27,31,25,0.85)' }}>
                     <p className="text-xs" style={{ color: COLORS.accent }}>
                       {linePoints.length === 0
@@ -28125,12 +28222,30 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                         setPencilMode(false);
                         setLinePoints([]);
                         setPencilStrokes([]);
-                        setMeasureMode(!measureMode);
+                        const stop = measureMode && measureKind === 'line';
+                        setMeasureKind('line');
+                        setMeasureMode(!stop);
                       }}
                       className="w-full text-left rounded-lg p-3 font-display font-semibold flex items-center gap-2"
-                      style={{ background: measureMode ? COLORS.accent : COLORS.surfaceRaised, color: measureMode ? COLORS.ink2 : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                      style={{ background: measureMode && measureKind === 'line' ? COLORS.accent : COLORS.surfaceRaised, color: measureMode && measureKind === 'line' ? COLORS.ink2 : COLORS.ink, border: `1px solid ${COLORS.line}` }}
                     >
-                      📏 {measureMode ? 'Stop measuring' : 'Draw & Measure'}
+                      📏 {measureMode && measureKind === 'line' ? 'Stop measuring' : 'Draw & Measure'}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowMapToolsMenu(false);
+                        setPlacingPin(false);
+                        setPencilMode(false);
+                        setLinePoints([]);
+                        setPencilStrokes([]);
+                        const stop = measureMode && measureKind === 'area';
+                        setMeasureKind('area');
+                        setMeasureMode(!stop);
+                      }}
+                      className="w-full text-left rounded-lg p-3 font-display font-semibold flex items-center gap-2"
+                      style={{ background: measureMode && measureKind === 'area' ? COLORS.accent : COLORS.surfaceRaised, color: measureMode && measureKind === 'area' ? COLORS.ink2 : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                    >
+                      📐 {measureMode && measureKind === 'area' ? 'Stop measuring area' : 'Measure area'}
                     </button>
                     <button
                       onClick={() => {
@@ -28352,6 +28467,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     style={{ background: mapUnit === opt.key ? COLORS.accent : COLORS.surfaceRaised, color: mapUnit === opt.key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}
                   >
                     {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs font-semibold mt-4 mb-2" style={{ color: COLORS.inkDim }}>Area unit (this device)</p>
+              <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Used by Measure area. You can also switch it while measuring.</p>
+              <div className="flex gap-2 flex-wrap">
+                {AREA_UNITS.map((u) => (
+                  <button
+                    key={u.key}
+                    onClick={() => setAreaUnitPref(u.key)}
+                    className="rounded-lg py-2 px-3 text-sm font-semibold"
+                    style={{ background: areaUnit === u.key ? COLORS.accent : COLORS.surfaceRaised, color: areaUnit === u.key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                  >
+                    {u.label}
                   </button>
                 ))}
               </div>
