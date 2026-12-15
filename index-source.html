@@ -6461,6 +6461,36 @@ function recentCutoffDate() {
   return d;
 }
 function recentKey() { return recentCutoffDate().getTime().toString(36); }
+// ---- "What's new" popup ----
+// WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
+// Each person sees it once. `admin: true` lines show only to admin and safety.
+const WHATS_NEW = {
+  id: 'v517',
+  items: [
+    { text: 'After each update you will now see a short note like this one.' },
+    { text: 'The app downloads less, to save data. Timesheets show this month and last month.' },
+    { text: 'Admin and safety: tap "Load older" to see older records.', admin: true },
+  ],
+};
+function showWhatsNew(person, isOffice) {
+  const seenKey = 'whatsNewSeen_' + person;
+  try { if (localStorage.getItem(seenKey) === WHATS_NEW.id) return; } catch (e) { return; }
+  const items = WHATS_NEW.items.filter((i) => !i.admin || isOffice);
+  if (!items.length || document.getElementById('whats-new')) return;
+  const make = (tag, css, text) => { const el = document.createElement(tag); el.style.cssText = css; if (text) el.textContent = text; return el; };
+  const back = make('div', 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:20px');
+  back.id = 'whats-new';
+  const card = make('div', 'background:#242A22;color:#F0EFE6;border:2px solid #7FA37E;border-radius:14px;padding:20px;width:100%;max-width:420px;max-height:80vh;overflow:auto;font-family:Inter,sans-serif');
+  card.appendChild(make('div', 'font-size:20px;font-weight:700;margin-bottom:12px', "What's new"));
+  const list = make('ul', 'margin:0 0 16px;padding-left:20px;list-style:disc;line-height:1.45');
+  items.forEach((i) => list.appendChild(make('li', 'margin-bottom:8px', i.text)));
+  card.appendChild(list);
+  const ok = make('button', 'width:100%;padding:12px;border:0;border-radius:10px;background:#7FA37E;color:#1B1F19;font-size:16px;font-weight:700', 'Got it');
+  ok.onclick = () => { try { localStorage.setItem(seenKey, WHATS_NEW.id); } catch (e) {} back.remove(); };
+  card.appendChild(ok);
+  back.appendChild(card);
+  document.body.appendChild(back);
+}
 function isLowData() {
   try { return localStorage.getItem('lowDataMode') === '1'; } catch (e) { return false; }
 }
@@ -19685,6 +19715,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       if (onInsp) inspRef.off('value', onInsp);
     };
   }, [accessKnown, canSeeLogs, seesEveryone, historyAll]);
+
+  // What changed in this update, once per person (not in Diagnostics "View as").
+  useEffect(() => {
+    if (!accessKnown || window.__viewAs) return undefined;
+    showWhatsNew(currentMechanic, seesEveryone);
+    return () => { const el = document.getElementById('whats-new'); if (el) el.remove(); };
+  }, [currentMechanic, accessKnown, seesEveryone]);
 
   // Banked hours totals for everyone need every shift ever.
   useEffect(() => { if (screen === 'bankedHours' && seesEveryone) setHistoryAll(true); }, [screen, seesEveryone]);
