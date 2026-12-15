@@ -6452,6 +6452,15 @@ function lowDataPersonRef(base, field, person) {
   } catch (e) {}
   return base.orderByKey().startAt((Date.now() - 14 * 24 * 3600 * 1000).toString(36));
 }
+// Only this month and last month (plus a week of slack) download by default. Record ids
+// start with the time they were made in base 36, so a key range needs no database index.
+function recentCutoffDate() {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  d.setDate(d.getDate() - 7);
+  return d;
+}
+function recentKey() { return recentCutoffDate().getTime().toString(36); }
 function isLowData() {
   try { return localStorage.getItem('lowDataMode') === '1'; } catch (e) { return false; }
 }
@@ -16868,6 +16877,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [iconUploadPct, setIconUploadPct] = useState(0);
   const [uploadingMachineIconType, setUploadingMachineIconType] = useState(null);
   const [orders, setOrders] = useState(() => cacheGet('orders', []));
+  const [ordersLive, setOrdersLive] = useState(false);
+  const [historyAll, setHistoryAll] = useState(false); // "Load older" (admin / safety)
   const [currentMechanic, setCurrentMechanic] = useState(null);
   const [campShowEveryone, setCampShowEveryone] = useState(false);
   const [screen, setScreen] = useState('login');
@@ -17525,7 +17536,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // Low data mode: nothing is downloaded until someone signs in, and then only the last
     // 14 days (ids start with a base36 timestamp, so no database index is needed).
     if (isLowData() && !currentMechanic) return undefined;
-    const tsRef = isLowData() ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic) : tsBase;
+    const tsRef = isLowData() ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic)
+      : (historyAll ? tsBase : tsBase.orderByKey().startAt(recentKey()));
     let onTs = null;
     (async () => {
       await selfHealMigration('timesheets', 'timesheetEntries', 'timesheet entries');
@@ -17536,29 +17548,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       });
     })();
     return () => { if (onTs) tsRef.off('value', onTs); };
-  }, [isLowData() ? currentMechanic : null]);
-
-  // Everyone except admin only downloads the last 30 days of driver logs and
-  // pre-trips. Record ids start with a base36 timestamp (see uid()), so a key
-  // range query works without any database index, and older phones don't have
-  // to chew through the whole history on every open.
-  const slimHistory = !admins.includes(currentMechanic);
-  const historyCutoffKey = () => (Date.now() - 30 * 24 * 3600 * 1000).toString(36);
-  useEffect(() => {
-    const base = firebase.database().ref('driverLogRecords');
-    const ref = slimHistory ? base.orderByKey().startAt(historyCutoffKey()) : base;
-    let on = null;
-    (async () => {
-      await selfHealMigration('driverLogs', 'driverLogRecords', 'driver logs');
-      on = ref.on('value', (snap) => {
-        const val = applyPendingWrites('driverLogs', Object.values(snap.val() || {}));
-        setDriverLogs(val);
-        cacheSet('driverLogs', val);
-        setDriverLogsLive(true);
-      });
-    })();
-    return () => { if (on) ref.off('value', on); };
-  }, [slimHistory]);
+  }, [isLowData() ? currentMechanic : null, historyAll]);
 
   useEffect(() => {
     const ref = firebase.database().ref('driverLogApprovals');
@@ -17579,21 +17569,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     });
     return () => ref.off('value', on);
   }, []);
-
-  useEffect(() => {
-    const base = firebase.database().ref('inspectionRecords');
-    const ref = slimHistory ? base.orderByKey().startAt(historyCutoffKey()) : base;
-    let on = null;
-    (async () => {
-      await selfHealMigration('preTripInspections', 'inspectionRecords', 'pre-trip inspections');
-      on = ref.on('value', (snap) => {
-        const val = Object.values(snap.val() || {});
-        setPreTripInspections(val);
-        cacheSet('preTripInspections', val);
-      });
-    })();
-    return () => { if (on) ref.off('value', on); };
-  }, [slimHistory]);
 
   useEffect(() => {
     const ref = firebase.database().ref('mapFolders');
@@ -18145,8 +18120,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   useEffect(() => {
     const db = firebase.database();
     const metaRef = db.ref('meta');
-    const ordersRef = db.ref('workOrders');
-    const templatesRef = db.ref('templates');
     const ready = { meta: false, orders: false, templates: false };
     const checkReady = () => {
       if (ready.meta && ready.orders && ready.templates) setLoading(false);
@@ -18175,45 +18148,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       ready.meta = true;
       checkReady();
     }, onLoadError('the employee list'));
-    let onOrders = null;
-    if (isLowData()) {
-      // Low data mode doesn't show the work order board or checklists, so it never
-      // downloads them (and must never "fill in defaults" for them either).
-      ready.orders = true;
-      ready.templates = true;
-      checkReady();
-      return () => { metaRef.off('value', onMeta); };
-    }
-    // Self-healing safety net — see selfHealMigration. Guarantees
-    // workOrders is populated before it's ever treated as the live
-    // source, whether or not anyone ran the migration button first.
-    (async () => {
-      await selfHealMigration('orders', 'workOrders', 'work orders');
-      onOrders = ordersRef.on('value', (snap) => {
-        const val = Object.values(snap.val() || {});
-        setOrders(val);
-        cacheSet('orders', val);
-        ready.orders = true;
-        checkReady();
-      }, onLoadError('work orders'));
-    })();
-    const onTemplates = templatesRef.on('value', (snap) => {
-      const t = snap.val();
-      if (t) {
-        setTemplates(t);
-        cacheSet('templates', t);
-      } else {
-        templatesRef.set(DEFAULT_TEMPLATES);
-      }
-      ready.templates = true;
-      checkReady();
-    }, onLoadError('checklist templates'));
-
-    return () => {
-      metaRef.off('value', onMeta);
-      if (onOrders) ordersRef.off('value', onOrders);
-      templatesRef.off('value', onTemplates);
-    };
+    // Work orders and checklists load separately, only for people who use the board.
+    ready.orders = true;
+    ready.templates = true;
+    checkReady();
+    return () => { metaRef.off('value', onMeta); };
   }, []);
 
   useEffect(() => {
@@ -18436,21 +18375,32 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return () => ref.off('value', on);
   }, []);
 
+  const seesEveryone = !!currentMechanic && (admins.includes(currentMechanic) || roles[slugForMechanic(currentMechanic)] === 'safety');
   useEffect(() => {
     const base = firebase.database().ref('productionShiftRecords');
     if (isLowData() && !currentMechanic) return undefined;
-    const ref = isLowData() ? lowDataPersonRef(base, 'employee', currentMechanic) : base;
+    const ref = isLowData() ? lowDataPersonRef(base, 'employee', currentMechanic)
+      : (historyAll ? base : base.orderByKey().startAt(recentKey()));
+    // Banked hours add up over all time, so people also get all of their own shifts.
+    const ownRef = (!isLowData() && !historyAll && currentMechanic && !seesEveryone)
+      ? base.orderByChild('employee').equalTo(currentMechanic) : null;
     let on = null;
+    let onOwn = null;
+    let main = null;
+    let own = {};
+    const publish = () => {
+      if (!main) return; // never replace the saved copy with only part of the list
+      const val = applyPendingWrites('productionShifts', Object.values({ ...own, ...main }));
+      setProductionShifts(val);
+      cacheSet('productionShifts', val);
+    };
     (async () => {
       await selfHealMigration('productionShifts', 'productionShiftRecords', 'production shifts');
-      on = ref.on('value', (snap) => {
-        const val = applyPendingWrites('productionShifts', Object.values(snap.val() || {}));
-        setProductionShifts(val);
-        cacheSet('productionShifts', val);
-      });
+      on = ref.on('value', (snap) => { main = snap.val() || {}; publish(); });
+      if (ownRef) onOwn = ownRef.on('value', (snap) => { own = snap.val() || {}; publish(); });
     })();
-    return () => { if (on) ref.off('value', on); };
-  }, [isLowData() ? currentMechanic : null]);
+    return () => { if (on) ref.off('value', on); if (onOwn) ownRef.off('value', onOwn); };
+  }, [currentMechanic, historyAll, seesEveryone]);
 
   const [tickets, setTickets] = useState(null);
   useEffect(() => {
@@ -19211,7 +19161,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return 'employee';
   };
   const isForeman = !!currentMechanic && roleFor(currentMechanic) === 'foreman';
-  const hasBoardAccess = (name) => admins.includes(name) || !boardAccess._on || boardAccess[slugForMechanic(name)] === true;
+  const hasBoardAccess = (name) => admins.includes(name) || roleFor(name) === 'safety'
+    || (boardAccess._on ? boardAccess[slugForMechanic(name)] === true : (roleFor(name) !== 'foreman' && boardByDefault(name)));
   // Who gets the board today, used to pre-tick the list the first time.
   const boardByDefault = (name) => admins.includes(name) || jobTypeFor(name) === 'mechanic' || altListFor(name).includes('__mechanic__');
   const boardSaveFailed = () => alert("That didn't save. Check your signal and try again.");
@@ -19633,6 +19584,123 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   };
   const hasAltRole = (name) => altListFor(name).length > 0;
   const jobTypeForValue = (value) => (value === '__mechanic__' ? 'mechanic' : jobTypeForUnit(value, unitTypes));
+  // ---- Only download what this person actually uses ----
+  const [roleInfoReady, setRoleInfoReady] = useState(false);
+  useEffect(() => {
+    if (!currentMechanic) return undefined;
+    let live = true;
+    Promise.all(['admins', 'roles', 'boardAccess', 'unitAssignments', 'altUnitAssignments', 'unitTypes']
+      .map((p) => firebase.database().ref(p).once('value')))
+      .then(() => setTimeout(() => { if (live) setRoleInfoReady(true); }, 0))
+      .catch(() => {});
+    return () => { live = false; };
+  }, [currentMechanic]);
+  const accessKnown = !!currentMechanic && (roleInfoReady || Object.keys(unitAssignments).length > 0);
+  const canBoard = accessKnown && hasBoardAccess(currentMechanic);
+  const isDriver = accessKnown && [assignedUnitFor(currentMechanic), ...altListFor(currentMechanic), todaysJobChoice]
+    .some((v) => v && v !== '__mechanic__' && machineType(v, unitTypes) === 'winch');
+  const canSeeLogs = accessKnown && (seesEveryone || isDriver);
+
+  // Work order board and checklists: mechanics, admin and safety only.
+  useEffect(() => {
+    if (!accessKnown) return undefined;
+    if (!canBoard || isLowData()) {
+      setOrders((prev) => (prev.length ? [] : prev));
+      cacheSet('orders', []);
+      return undefined;
+    }
+    const ordersRef = firebase.database().ref('workOrders');
+    const templatesRef = firebase.database().ref('templates');
+    const failed = (label) => (err) => {
+      if (typeof showFatalError === 'function') showFatalError(`Couldn't load ${label} — ${err && err.message ? err.message : err}`);
+    };
+    let onOrders = null;
+    let stopped = false;
+    (async () => {
+      await selfHealMigration('orders', 'workOrders', 'work orders');
+      if (stopped) return;
+      onOrders = ordersRef.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setOrders(val);
+        cacheSet('orders', val);
+        setOrdersLive(true);
+      }, failed('work orders'));
+    })();
+    const onTemplates = templatesRef.on('value', (snap) => {
+      const t = snap.val();
+      if (t) {
+        setTemplates(t);
+        cacheSet('templates', t);
+      } else {
+        templatesRef.set(DEFAULT_TEMPLATES);
+      }
+    }, failed('checklist templates'));
+    return () => {
+      stopped = true;
+      setOrdersLive(false);
+      if (onOrders) ordersRef.off('value', onOrders);
+      templatesRef.off('value', onTemplates);
+    };
+  }, [accessKnown, canBoard]);
+
+  // Driver logs and pre-trips: the driver (last 30 days), admin and safety.
+  useEffect(() => {
+    if (!accessKnown) return undefined;
+    if (!canSeeLogs) {
+      setDriverLogs((prev) => (prev.length ? [] : prev));
+      setPreTripInspections((prev) => (prev.length ? [] : prev));
+      cacheSet('driverLogs', []);
+      cacheSet('preTripInspections', []);
+      return undefined;
+    }
+    const from = seesEveryone ? (historyAll ? null : recentKey()) : (Date.now() - 30 * 24 * 3600 * 1000).toString(36);
+    const scoped = (path) => {
+      const base = firebase.database().ref(path);
+      return from ? base.orderByKey().startAt(from) : base;
+    };
+    const logRef = scoped('driverLogRecords');
+    const inspRef = scoped('inspectionRecords');
+    let onLog = null;
+    let onInsp = null;
+    let stopped = false;
+    (async () => {
+      await selfHealMigration('driverLogs', 'driverLogRecords', 'driver logs');
+      await selfHealMigration('preTripInspections', 'inspectionRecords', 'pre-trip inspections');
+      if (stopped) return;
+      onLog = logRef.on('value', (snap) => {
+        const val = applyPendingWrites('driverLogs', Object.values(snap.val() || {}));
+        setDriverLogs(val);
+        cacheSet('driverLogs', val);
+        setDriverLogsLive(true);
+      });
+      onInsp = inspRef.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setPreTripInspections(val);
+        cacheSet('preTripInspections', val);
+      });
+    })();
+    return () => {
+      stopped = true;
+      if (onLog) logRef.off('value', onLog);
+      if (onInsp) inspRef.off('value', onInsp);
+    };
+  }, [accessKnown, canSeeLogs, seesEveryone, historyAll]);
+
+  // Banked hours totals for everyone need every shift ever.
+  useEffect(() => { if (screen === 'bankedHours' && seesEveryone) setHistoryAll(true); }, [screen, seesEveryone]);
+  useEffect(() => { setHistoryAll(false); }, [currentMechanic]);
+
+  // One work order straight from the database, for people who don't load the board
+  // (an operator closing their own downtime). Falls back to the phone's copy.
+  const getOrder = async (id, mustBeFresh) => {
+    try {
+      const snap = await withTimeout(firebase.database().ref('workOrders/' + id).once('value'), 3000);
+      return snap.val() || null;
+    } catch (e) {
+      return (mustBeFresh && !canBoard) ? null : (orders.find((o) => o.id === id) || null);
+    }
+  };
+
   // The oil-overdue banner is for mechanics only: whoever is signed in and working as a mechanic
   // today (their assigned unit isn't a production machine, or they picked Mechanic as today's job).
   const oilBannerUnits = (currentMechanic && (todaysJobChoice ? jobTypeForValue(todaysJobChoice) : jobTypeFor(currentMechanic)) === 'mechanic') ? oilOverdueUnits : [];
@@ -21208,7 +21276,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return match ? { lat: match.lat, lng: match.lng } : null;
   };
 
-  // Machine tracks are recorded ONLY by the Cloud Run job (every minute, from
+  // Machine tracks are recorded ONLY by the Cloud Run job (every 10 minutes, from
   // Samsara's full GPS history). The app used to also write its own points
   // here, but it saved its whole local copy of the list, which overwrote the
   // detailed points the server had recorded and brought back the straight
@@ -21815,10 +21883,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
 
   // No board access: any work order screen goes to the person's own time clock.
   useEffect(() => {
-    if (!currentMechanic || !boardAccess._on || (window.__viewAs && viewAsExample)) return;
+    if (!accessKnown || (window.__viewAs && viewAsExample)) return;
     if (!['dashboard', 'units', 'unit', 'order', 'machines'].includes(screen) || hasBoardAccess(currentMechanic)) return;
     setScreen(usesShiftScreen(jobTypeFor(currentMechanic)) ? 'shift' : 'timeclock');
-  }, [screen, currentMechanic, boardAccess, admins]);
+  }, [screen, currentMechanic, boardAccess, admins, accessKnown, canBoard]);
 
   // Camp iPad is timesheets only: anything else (maps, work orders, safety...) bounces
   // back to the person's own time screen.
@@ -22250,7 +22318,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       await patchOpenProductionShift({ downtimeLog: nextLog });
 
       const hrs = samsaraHoursFor(machine);
-      const existing = entry.orderId ? orders.find((o) => o.id === entry.orderId) : null;
+      const existing = entry.orderId ? await getOrder(entry.orderId) : null;
       if (fix.fixed) {
         const noteText = `Fixed: ${fix.whatFixed} — by ${fix.fixedBy.join(', ')}. Machine back up ${fmtTime(endIso)}.`;
         const note = await buildNote(noteText, 'fix');
@@ -22365,7 +22433,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           notifyPeople(mechanicsToNotify(), `⚠ Machine was down — ${machine}`, `${who}: ${shortReason}`);
         } else if (d.orderId) {
           const was = prevLog.find((x) => x.id === d.id);
-          const o = orders.find((x) => x.id === d.orderId);
+          const o = await getOrder(d.orderId);
           const op = {};
           if (was && was.reason !== d.reason) op.description = await buildLocalizedField('⚠ Downtime: ' + d.reason, lang);
           if (o && d.fixed === true && d.end && o.status !== 'Done') {
@@ -22381,7 +22449,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       // A removed downtime takes its repair job with it, but only if nobody has touched that job yet.
       for (const was of prevLog) {
         if (was.orderId && !nextLog.some((x) => x.id === was.id)) {
-          const o = orders.find((x) => x.id === was.orderId);
+          const o = await getOrder(was.orderId, true);
           if (o && o.status === 'Open' && !(o.notes || []).length && !(o.workedOnBy || []).length && !o.hours) await deleteOneOrder(o.id);
         }
       }
@@ -23366,7 +23434,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // that's rare and easy to spot/delete, versus needing a server-side
   // scheduler for this one thing.
   useEffect(() => {
-    if (!isAdmin && !isForeman) return;
+    if ((!isAdmin && !isForeman) || !ordersLive) return;
     units.forEach((unit) => {
       const slug = slugForUnit(unit);
       const diag = samsaraDiagnostics[slug];
@@ -23413,7 +23481,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // is up, create the one oil change work order for this cycle (fixed id built from the last-change
   // date, so two phones writing at once overwrite each other instead of making two).
   useEffect(() => {
-    if (!isAdmin && !isForeman) return;
+    if ((!isAdmin && !isForeman) || !ordersLive) return;
     units.forEach((unit) => {
       const timed = timedOilInfo(unit);
       if (!timed || !timed.overdue) return;
@@ -23446,7 +23514,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       })();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oilReminders, oilChangeDates, samsaraDiagnostics, unitTypes, units.join(','), orders.length]);
+  }, [oilReminders, oilChangeDates, samsaraDiagnostics, unitTypes, units.join(','), orders.length, ordersLive]);
 
   // Tidies up duplicate auto-generated oil change orders from before the one-per-cycle fix:
   // keeps the oldest open one per unit and removes the untouched extras.
@@ -25544,6 +25612,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   }
 
   // ---------- TIMESHEETS (admin only) ----------
+  const olderButton = (seesEveryone && !isLowData()) ? (
+    historyAll
+      ? <p className="text-xs my-2" style={{ color: COLORS.inkDim }}>All history loaded.</p>
+      : <div className="my-2"><Btn variant="ghost" onClick={() => setHistoryAll(true)}>Load older (showing since {recentCutoffDate().toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })})</Btn></div>
+  ) : null;
+
   if (screen === 'approvals') {
     if (!isAdmin && !isSafety) {
       return (
@@ -25557,6 +25631,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       );
     }
     return (
+      <React.Fragment>
       <ApprovalsPage
         items={approvalItems}
         selectedId={approvalSelectedId}
@@ -25623,6 +25698,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           );
         }}
       />
+      <div style={{ background: COLORS.bg }} className="px-5 pb-6">{olderButton}</div>
+      </React.Fragment>
     );
   }
 
@@ -25870,6 +25947,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             <h2 className="font-display text-lg font-semibold uppercase tracking-wide">Totals</h2>
             <Btn variant="ghost" onClick={() => exportTimesheetsFullMonth(false)}>📤 Export & Share (full month)</Btn>
           </div>
+          {olderButton}
 
           {Object.keys(totalsByMechanic).length === 0 ? (
             <p className="text-sm mb-8" style={{ color: COLORS.line }}>No shifts in this range.</p>
@@ -26867,6 +26945,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             <h2 className="font-display text-lg font-semibold uppercase tracking-wide">Totals</h2>
             <Btn variant="ghost" onClick={() => exportTimesheetsFullMonth(true)}>📤 Export & Share (full month)</Btn>
           </div>
+          {olderButton}
 
           {Object.keys(totalsByMechanic).length === 0 && filteredProduction.length === 0 ? (
             <p className="text-sm mb-8" style={{ color: COLORS.line }}>No shifts in this range.</p>
