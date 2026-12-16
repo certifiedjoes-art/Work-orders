@@ -6431,6 +6431,7 @@ const WHATS_NEW = {
   items: [
     { text: 'Typed the wrong crossing number or hours on an extra task? You can now edit it on your shift. You have 7 days.' },
     { text: 'Shout-outs have been removed.' },
+    { text: 'The "Clock in?" popup no longer shows if you already clocked in today.' },
     { text: 'Approving timesheets: open one to see its total hours.', admin: true },
   ],
 };
@@ -17603,6 +17604,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [tsFilterEnd, setTsFilterEnd] = useState('');
   const [tsEmailDraft, setTsEmailDraft] = useState(null);
   const [showClockInPrompt, setShowClockInPrompt] = useState(false);
+  const [timesheetsReady, setTimesheetsReady] = useState(false);
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [editingOrderChecklistId, setEditingOrderChecklistId] = useState(null);
   const [showFireworks, setShowFireworks] = useState(false);
@@ -17632,6 +17634,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const tsBase = firebase.database().ref('timesheetEntries');
     // Low data mode: nothing is downloaded until someone signs in, and then only the last
     // 14 days (ids start with a base36 timestamp, so no database index is needed).
+    setTimesheetsReady(false);
     if (isLowData() && !currentMechanic) return undefined;
     const tsRef = isLowData() ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic)
       : (historyAll ? tsBase : tsBase.orderByKey().startAt(recentKey()));
@@ -17642,6 +17645,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         const val = applyPendingWrites('timesheets', Object.values(snap.val() || {}));
         setTimesheets(val);
         cacheSet('timesheets', val);
+        setTimesheetsReady(true);
       });
     })();
     return () => { if (onTs) tsRef.off('value', onTs); };
@@ -22759,17 +22763,25 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMechanic, !!openEntry, !!openProductionShift, keepAlivePending]);
 
-  // Prompt to clock in once per login, if they haven't already for today.
+  // Prompt to clock in once per login, only if they haven't clocked in today.
+  // It waits for the timesheets to arrive first: asking before then made it
+  // pop up for people who were already clocked in.
   // Mechanics only — production employees already get a clear "Not clocked
   // in" prompt right on their own Shift screen, no need to duplicate it here.
   // Admins are skipped too — Joe opening the work order board to check on
   // things isn't him starting a shift, so it shouldn't nag him to clock in.
+  const clockPromptDone = useRef(null);
   useEffect(() => {
-    if (currentMechanic && !openEntry && !existingClockInFor(currentMechanic) && jobTypeFor(currentMechanic) === 'mechanic' && !isAdmin) {
+    if (!currentMechanic) { clockPromptDone.current = null; return; }
+    if (!timesheetsReady || clockPromptDone.current === currentMechanic) return;
+    clockPromptDone.current = currentMechanic;
+    const today = todayStr();
+    const workedToday = timesheets.some((t) => t.mechanic === currentMechanic && t.clockIn && localDateFromIso(t.clockIn) === today);
+    if (!workedToday && !existingClockInFor(currentMechanic) && jobTypeFor(currentMechanic) === 'mechanic' && !isAdmin) {
       setShowClockInPrompt(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentMechanic]);
+  }, [currentMechanic, timesheetsReady]);
 
   const [timeClockActionPending, setTimeClockActionPending] = useState(false);
 
