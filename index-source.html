@@ -4543,8 +4543,10 @@ function MapCanvas({
             {/* Unseen larger circle so the small pin is still easy to tap */}
             <circle r="13" fill="transparent" />
             <g opacity="0.7">
-              <circle r="7" fill={def.color} stroke="#fff" strokeWidth="1.25" />
-              {def.drawn
+              {!def.image && <circle r="7" fill={def.color} stroke="#fff" strokeWidth="1.25" />}
+              {def.image
+                ? <image href={def.image} x="-9" y="-9" width="18" height="18" />
+                : def.drawn
                 ? <path d={RUTS_PATH} transform="scale(0.64)" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
                 : <text textAnchor="middle" y="3" fontSize="8">{def.icon}</text>}
             </g>
@@ -4601,22 +4603,39 @@ function MapPinForm({ type, canChoosePublic, onSubmit, onCancel }) {
 // dropped will use, without arming placement mode. Reusing this same grid
 // pattern rather than the old inline one inside MapPinForm, since the type
 // choice now happens ahead of time instead of at drop time.
-function PinTypePicker({ selected, onChoose, onClose }) {
+function PinTypePicker({ selected, onChoose, onClose, canEditIcon, onEdit }) {
+  // Tap picks a type; press and hold changes its icon.
+  const timer = useRef(null);
+  const held = useRef(false);
+  const stop = () => { if (timer.current) clearTimeout(timer.current); };
+  const start = (key) => {
+    held.current = false;
+    stop();
+    if (!canEditIcon(key)) return;
+    timer.current = setTimeout(() => { held.current = true; onEdit(key); }, 500);
+  };
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 150, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }} onClick={onClose}>
       <div className="w-full p-5" style={{ background: COLORS.bg, borderRadius: '16px 16px 0 0', border: `2px solid ${COLORS.line}`, borderBottom: 'none' }} onClick={(e) => e.stopPropagation()}>
-        <h2 className="font-display text-lg font-bold mb-3">Pin type</h2>
-        <div className="grid grid-cols-2 gap-2">
+        <h2 className="font-display text-lg font-bold mb-1">Pin type</h2>
+        <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Press and hold a pin to change its icon.</p>
+        <div className="grid grid-cols-2 gap-2" style={{ maxHeight: '55vh', overflowY: 'auto' }}>
           {Object.entries(PIN_TYPES).map(([key, def]) => (
             <button
               key={key}
-              onClick={() => { onChoose(key); onClose(); }}
+              onClick={() => { if (held.current) { held.current = false; return; } onChoose(key); onClose(); }}
+              onPointerDown={() => start(key)}
+              onPointerUp={stop}
+              onPointerLeave={stop}
+              onPointerCancel={stop}
+              onContextMenu={(e) => e.preventDefault()}
               className="rounded-lg px-3 py-3 text-sm font-semibold flex items-center justify-center gap-2"
-              style={{ background: selected === key ? def.color : COLORS.surfaceRaised, color: selected === key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+              style={{ WebkitUserSelect: 'none', userSelect: 'none', WebkitTouchCallout: 'none', background: selected === key ? def.color : COLORS.surfaceRaised, color: selected === key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}
             >
               <PinIcon def={def} />{def.label}
             </button>
           ))}
+          <button onClick={() => onEdit(null)} className="rounded-lg px-3 py-3 text-sm font-semibold" style={{ color: COLORS.accent, border: `1px dashed ${COLORS.line}` }}>+ New pin type</button>
         </div>
       </div>
     </div>
@@ -6427,12 +6446,9 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v521',
+  id: 'v522',
   items: [
-    { text: 'Typed the wrong crossing number or hours on an extra task? You can now edit it on your shift. You have 7 days.' },
-    { text: 'Shout-outs have been removed.' },
-    { text: 'The "Clock in?" popup no longer shows if you already clocked in today.' },
-    { text: 'Approving timesheets: open one to see its total hours.', admin: true },
+    { text: 'Maps: you can now add your own pin type with its own icon. Press and hold Drop a pin, then tap New pin type.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -9562,6 +9578,7 @@ const pinTypeDef = (t) => PIN_TYPES[t] || PIN_TYPES.other;
 // Drawn icon for pin types that have no matching emoji (machine ruts).
 const RUTS_PATH = 'M-4 -7C-1.5 -4 -6.5 -1 -4 2C-2.5 4 -3 5.5 -4 7M4 -7C6.5 -4 1.5 -1 4 2C5.5 4 5 5.5 4 7';
 function PinIcon({ def }) {
+  if (def.image) return <img src={def.image} alt="" draggable="false" style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0, pointerEvents: 'none' }} />;
   if (!def.drawn) return <span>{def.icon}</span>;
   return (
     <svg viewBox="-12 -12 24 24" width="20" height="20" style={{ flexShrink: 0 }}>
@@ -9579,6 +9596,82 @@ const PIN_TYPES = {
   ruts: { label: 'Machine Ruts', drawn: true, color: '#7A4E2B', alwaysPublic: true },
   other: { label: 'Other', icon: '📍', color: '#9B8AA8', alwaysPublic: false },
 };
+
+// Pin types people add in the app, and uploaded icons, live in mapPinTypes/{id}.
+// They are folded into PIN_TYPES so every place that draws a pin picks them up.
+const BUILTIN_PIN_TYPES = { ...PIN_TYPES };
+function applyCustomPinTypes(custom) {
+  Object.keys(PIN_TYPES).forEach((k) => { if (!BUILTIN_PIN_TYPES[k]) delete PIN_TYPES[k]; });
+  Object.assign(PIN_TYPES, BUILTIN_PIN_TYPES);
+  Object.entries(custom || {}).forEach(([key, t]) => {
+    if (!t) return;
+    const image = typeof t.image === 'string' && t.image.indexOf('data:image/') === 0 ? t.image : undefined;
+    if (BUILTIN_PIN_TYPES[key]) {
+      if (image) PIN_TYPES[key] = { ...BUILTIN_PIN_TYPES[key], image, drawn: false };
+    } else if (t.label) {
+      PIN_TYPES[key] = { label: String(t.label), icon: '📍', color: '#9B8AA8', alwaysPublic: true, image, addedBy: t.addedBy };
+    }
+  });
+}
+
+// Shrinks a chosen picture to a small square PNG (see-through areas stay see-through).
+function pinIconFromFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const size = 96;
+      const canvas = document.createElement('canvas');
+      canvas.width = size; canvas.height = size;
+      const scale = Math.min(size / img.width, size / img.height);
+      const w = img.width * scale; const h = img.height * scale;
+      canvas.getContext('2d').drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('bad image')); };
+    img.src = url;
+  });
+}
+
+// New pin type (typeKey null), or a new icon for an existing one.
+function PinTypeEditor({ typeKey, onSave, onClose }) {
+  const existing = typeKey ? PIN_TYPES[typeKey] : null;
+  const [name, setName] = useState('');
+  const [image, setImage] = useState(existing && existing.image ? existing.image : '');
+  const [error, setError] = useState('');
+  const pick = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try { setImage(await pinIconFromFile(file)); setError(''); } catch (err) { setError("That picture couldn't be read. Try a PNG or JPG."); }
+  };
+  const save = () => {
+    if (!existing && !name.trim()) { setError('Give the pin a name.'); return; }
+    if (existing && !image) { setError('Choose a picture first.'); return; }
+    if (!navigator.onLine) { setError('You need signal to save this.'); return; }
+    onSave(typeKey, name.trim(), image);
+  };
+  return (
+    <div style={{ position: 'fixed', inset: 0, zIndex: 160, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }}>
+      <div className="w-full p-5" style={{ background: COLORS.bg, borderRadius: '16px 16px 0 0', border: `2px solid ${COLORS.line}`, borderBottom: 'none' }}>
+        <h2 className="font-display text-lg font-bold mb-3">{existing ? `Icon for ${existing.label}` : 'New pin type'}</h2>
+        {!existing && <TextInput value={name} onChange={(e) => setName(e.target.value.slice(0, 30))} placeholder="Name" className="w-full mb-3" />}
+        <label className="flex items-center gap-3 text-sm mb-3">
+          <span className="rounded-lg flex items-center justify-center" style={{ width: 56, height: 56, background: COLORS.surfaceRaised, fontSize: 28 }}>
+            {image ? <img src={image} alt="" style={{ width: 48, height: 48, objectFit: 'contain' }} /> : '📍'}
+          </span>
+          <span className="underline" style={{ color: COLORS.accent }}>Upload an icon</span>
+          <input type="file" accept="image/*" onChange={pick} style={{ display: 'none' }} />
+        </label>
+        {error && <p className="text-sm mb-2" style={{ color: '#E07A5F' }}>{error}</p>}
+        <div className="flex gap-2">
+          <Btn onClick={save}>Save</Btn>
+          <Btn variant="ghost" onClick={onClose}>Cancel</Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const LINE_TYPES = {
   road: { label: 'Road', color: '#C9A227', alwaysPublic: true },
@@ -17593,6 +17686,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [pickerFolderId, setPickerFolderId] = useState(null); // folder page open inside the map picker
   const [selectedPinType, setSelectedPinType] = useState(() => cacheGet('selectedPinType', 'hazard'));
   const [showPinTypePicker, setShowPinTypePicker] = useState(false);
+  const [pinTypeEdit, setPinTypeEdit] = useState(null); // { key } while adding a type or changing an icon
+  const [customPinTypes, setCustomPinTypes] = useState(() => { const c = cacheGet('mapPinTypes', {}); applyCustomPinTypes(c); return c; });
   const [showMapToolsMenu, setShowMapToolsMenu] = useState(false);
   const [showTimesheetMigration, setShowTimesheetMigration] = useState(false);
   const [lunchPrompt, setLunchPrompt] = useState(false);
@@ -17877,6 +17972,17 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       const val = snap.val() || [];
       setPins(val);
       cacheSet('pins', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapPinTypes');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      applyCustomPinTypes(val);
+      setCustomPinTypes(val);
+      cacheSet('mapPinTypes', val);
     });
     return () => ref.off('value', on);
   }, []);
@@ -21236,6 +21342,19 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       time: new Date().toISOString(),
     };
     await saveOneMapPin(entry);
+  };
+  // Anyone can add a type. Its icon can be changed by whoever added it or an admin;
+  // the built-in icons are admin only.
+  const canEditPinIcon = (key) => isAdmin || (!BUILTIN_PIN_TYPES[key] && !!PIN_TYPES[key] && PIN_TYPES[key].addedBy === currentMechanic);
+  const savePinType = (key, label, image) => {
+    const id = key || 'custom_' + uid();
+    const patch = BUILTIN_PIN_TYPES[id] ? { image }
+      : key ? { image }
+        : { label, image, addedBy: currentMechanic, time: new Date().toISOString() };
+    firebase.database().ref('mapPinTypes/' + id).update(stripUndefined(patch))
+      .catch(() => window.alert("That didn't save. Try again."));
+    if (!key) { setSelectedPinType(id); cacheSet('selectedPinType', id); setShowPinTypePicker(false); }
+    setPinTypeEdit(null);
   };
   const deleteMapPin = async (pinId) => {
     await deleteOneMapPin(pinId);
@@ -28341,7 +28460,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 selected={selectedPinType}
                 onChoose={(key) => { setSelectedPinType(key); cacheSet('selectedPinType', key); }}
                 onClose={() => setShowPinTypePicker(false)}
+                canEditIcon={canEditPinIcon}
+                onEdit={(key) => setPinTypeEdit({ key })}
               />
+            )}
+            {pinTypeEdit && (
+              <PinTypeEditor typeKey={pinTypeEdit.key} onSave={savePinType} onClose={() => setPinTypeEdit(null)} />
             )}
 
             {showMapToolsMenu && (
