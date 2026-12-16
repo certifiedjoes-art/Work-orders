@@ -6468,12 +6468,9 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v518',
+  id: 'v519',
   items: [
-    { text: 'After each update you will now see a short note like this one.' },
-    { text: 'Operators: there is now a Start Break / End Break button on your shift. Break time comes off your hours.' },
-    { text: 'The app downloads less, to save data. Timesheets show this month and last month.' },
-    { text: 'Admin and safety: tap "Load older" to see older records.', admin: true },
+    { text: "Admin: a receipt now shows on that person's timesheet for the day, and you can fix its amount there.", admin: true },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -11774,6 +11771,54 @@ function DataMigrationOverlay({ onClose }) {
 // Employees snap a photo of a receipt for something they bought for the
 // company. It's saved and goes out with the monthly email, listed on that
 // employee's own tab for the bookkeeper (photo attached).
+// Receipts a person sent in on one day, shown on that day's timesheet. Admin only; only the amount can be changed.
+// RECEIPT_ADMIN is filled in by the app, and only for an admin.
+let RECEIPT_ADMIN = { list: [], who: '' };
+function DayReceipts({ name, date }) {
+  const mine = RECEIPT_ADMIN.list.filter((r) => r.employee === name && (r.createdAt ? localDateStr(new Date(r.createdAt)) : r.date) === date);
+  if (!mine.length) return null;
+  return (
+    <div className="rounded-lg px-4 py-3 mt-2" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+      <p className="text-xs font-display uppercase tracking-wide mb-1" style={{ color: COLORS.accent }}>🧾 Receipts sent this day</p>
+      {mine.map((r) => <ReceiptRow key={r.id} r={r} />)}
+    </div>
+  );
+}
+
+function ReceiptRow({ r }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState('');
+  const save = () => {
+    const amount = value.trim();
+    if (!amount || isNaN(Number(amount)) || Number(amount) < 0) { alert('Type the amount as a number, like 45.20'); return; }
+    if (amount !== String(r.amount || '')) {
+      // Not awaited: with no signal the change is queued and sends later. The old amount is kept.
+      firebase.database().ref('receipts/' + r.id).update({ amount, previousAmount: r.amount || '', amountEditedBy: RECEIPT_ADMIN.who, amountEditedAt: Date.now() })
+        .catch(() => alert("Couldn't change the amount. Try again."));
+    }
+    setEditing(false);
+  };
+  return (
+    <div className="text-xs py-2" style={{ borderTop: `1px solid ${COLORS.line}` }}>
+      <div className="flex items-center justify-between gap-2">
+        <span>{r.note || 'Receipt'}</span>
+        <span className="flex items-center gap-3" style={{ color: COLORS.inkDim }}>
+          {r.photoUrl && <a href={r.photoUrl} target="_blank" rel="noreferrer" style={{ color: COLORS.accent }}>Photo</a>}
+          <span>{r.amount ? `$${r.amount}` : 'no amount'}</span>
+          {!editing && <button type="button" className="underline" style={{ color: COLORS.accent }} onClick={() => { setValue(String(r.amount || '')); setEditing(true); }}>Edit amount</button>}
+        </span>
+      </div>
+      {editing && (
+        <div className="flex gap-2 mt-2">
+          <input type="number" inputMode="decimal" aria-label="Receipt amount" value={value} onChange={(e) => setValue(e.target.value)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={{ background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+          <Btn onClick={save}>Save</Btn>
+          <Btn variant="ghost" onClick={() => setEditing(false)}>Cancel</Btn>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ReceiptCard({ employee, receipts, saving, onSubmit }) {
   const fileRef = useRef(null);
   const [open, setOpen] = useState(false);
@@ -22472,6 +22517,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     if (!trimmed || blocks.includes(trimmed)) return;
     await persistBlocks([...blocks, trimmed]);
   };
+  RECEIPT_ADMIN = admins.includes(currentMechanic) ? { list: receipts, who: currentMechanic } : { list: [], who: '' };
   MECHANIC_CREW = (mechanics || []).filter((m) => m && jobTypeFor(m) === 'mechanic').sort((a, b) => a.localeCompare(b));
   const updateProductionShift = async (id, patch) => {
     if (patch && !isAdmin && (patch.start !== undefined || patch.end !== undefined)) {
@@ -25754,6 +25800,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           if (item.kind === 'prod') {
             return (
               <div className="space-y-3">
+                <DayReceipts name={item.raw.employee} date={localDateFromIso(item.raw.start || item.raw.end)} />
                 {(item.raws || [item.raw]).map((sh) => (
                   <ProductionShiftEditCard
                     key={sh.id}
@@ -32554,7 +32601,7 @@ function PrintableTimesheetEntry({ entry }) {
 // machine: which unit/block, fuel delivered, and any downtime logged.
 // One timesheet per person per day: all of a day's stretches (block changes, machine changes,
 // a second clock-in) sit together in one card with the day's total.
-function ProductionDayBlock({ shifts, unitTypes, units, isAdmin, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift }) {
+function ProductionDayBlockInner({ shifts, unitTypes, units, isAdmin, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift }) {
   const ordered = [...shifts].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
   const renderStretch = (sh, embedded) => (
     editingShiftId === sh.id ? (
@@ -32600,6 +32647,15 @@ function ProductionDayBlock({ shifts, unitTypes, units, isAdmin, editingShiftId,
       <div className="space-y-2">
         {ordered.map((sh) => renderStretch(sh, true))}
       </div>
+    </div>
+  );
+}
+function ProductionDayBlock(props) {
+  const first = props.shifts[0] || {};
+  return (
+    <div>
+      <ProductionDayBlockInner {...props} />
+      <DayReceipts name={first.employee} date={localDateFromIso(first.start || first.end)} />
     </div>
   );
 }
@@ -32733,8 +32789,13 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
   );
 }
 function TimesheetEntryCard(props) {
-  if (cookDayInfo(props.entry)) return <CookDayCard {...props} />;
-  return <TimesheetEntryCardInner {...props} />;
+  const Card = cookDayInfo(props.entry) ? CookDayCard : TimesheetEntryCardInner;
+  return (
+    <div>
+      <Card {...props} />
+      <DayReceipts name={props.entry.mechanic} date={props.entry.date} />
+    </div>
+  );
 }
 
 // A cook's day-rate entry: half / 3/4 / full day plus a note on the work done.
