@@ -65,7 +65,7 @@
     let lastTouch = Date.now();
     ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((ev) =>
       window.addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
-    const SAFE_SCREENS = ['login', 'dashboard', 'units', 'unit', 'machines', 'oilChanges', 'shoutouts'];
+    const SAFE_SCREENS = ['login', 'dashboard', 'units', 'unit', 'machines', 'oilChanges'];
     const coveredByOverlay = () => {
       // Any big fixed-position layer (a pop-up, form sheet, menu drawer...) means "busy".
       const vw = window.innerWidth, vh = window.innerHeight;
@@ -518,7 +518,6 @@ const translations = {
     team: 'Team',
     timesheets: 'Timesheets',
     timeClock: 'Time Clock',
-    shoutouts: 'Shoutouts',
     logout: 'Log out',
     checkForUpdates: '🔄 Check for Updates',
     noOpenOrders: 'No open work orders right now.',
@@ -595,11 +594,8 @@ const translations = {
     yesDelete: 'Yes, delete',
     addPhotosProblem: '📷 Add photos of the problem',
     uploadingDots: 'Uploading…',
-    makeShoutout: '🎉 Make this a shoutout',
     statusPlaceholder: "What's the status? Any issues? Tips for next shift?",
-    shoutoutPlaceholder: 'Give someone credit for a job well done…',
     post: 'Post',
-    postShoutout: 'Post shoutout',
     photos: 'Photos',
     noOrdersMatchSearch: 'No work orders match that search.',
     allCaughtUp: 'All caught up!',
@@ -674,7 +670,6 @@ const translations = {
     team: 'Equipo',
     timesheets: 'Horarios',
     timeClock: 'Reloj de Tiempo',
-    shoutouts: 'Reconocimientos',
     logout: 'Cerrar sesión',
     checkForUpdates: '🔄 Buscar Actualizaciones',
     noOpenOrders: 'No hay órdenes de trabajo abiertas por ahora.',
@@ -750,11 +745,8 @@ const translations = {
     yesDelete: 'Sí, eliminar',
     addPhotosProblem: '📷 Agregar fotos del problema',
     uploadingDots: 'Subiendo…',
-    makeShoutout: '🎉 Convertir en reconocimiento',
     statusPlaceholder: '¿Cuál es el estado? ¿Algún problema? ¿Consejos para el próximo turno?',
-    shoutoutPlaceholder: 'Da crédito a alguien por un buen trabajo…',
     post: 'Publicar',
-    postShoutout: 'Publicar reconocimiento',
     photos: 'Fotos',
     noOrdersMatchSearch: 'Ninguna orden de trabajo coincide con esa búsqueda.',
     allCaughtUp: '¡Todo al día!',
@@ -829,7 +821,6 @@ const translations = {
     team: 'Team',
     timesheets: 'Tiedbalaunse',
     timeClock: 'Tiedklock',
-    shoutouts: 'Lov',
     logout: 'Uttrede',
     checkForUpdates: '🔄 No Nieheit kjike',
     noOpenOrders: 'Kjeen opne Oppdrachte opp dise Tiet.',
@@ -905,11 +896,8 @@ const translations = {
     yesDelete: 'Jo, läscht',
     addPhotosProblem: '📷 Fotoas fum Problem touféjen',
     uploadingDots: 'Ompladen…',
-    makeShoutout: '🎉 En Lov doarute moake',
     statusPlaceholder: 'Waut es dee Status? Enj Probleme? Tipps fa dän näakjste Shift?',
-    shoutoutPlaceholder: 'Jäft eenem Kjrädit fa goode Aarbeit…',
     post: 'Aufschekje',
-    postShoutout: 'Lov aufschekje',
     photos: 'Fotoas',
     noOrdersMatchSearch: 'Kjeen Oppdrach passt to dee Söak.',
     allCaughtUp: 'Aules opp Doag!',
@@ -3242,34 +3230,6 @@ function JokeBanner({ lang, customPdtJokes }) {
       <span style={{ fontSize: '1.4rem' }}>😄</span>
       <p className="flex-1 text-sm italic" style={{ color: COLORS.inkDim }}>{jokeOfTheDay(lang, customPdtJokes)}</p>
       <button onClick={() => setDismissed(true)} className="text-sm" style={{ color: COLORS.line }}>✕</button>
-    </div>
-  );
-}
-
-function MilestonePromptOverlay({ prompt, onSubmit, onSkip }) {
-  const [text, setText] = useState('');
-  if (!prompt) return null;
-  return (
-    <div className="fixed inset-0 z-50 p-6" style={{ background: 'rgba(0,0,0,0.8)', minHeight: '100vh' }}>
-      <div className="w-full max-w-sm mx-auto my-8 rounded-2xl p-6 text-center overflow-y-auto" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}`, maxHeight: '85vh' }}>
-        <p className="text-4xl mb-3">🏆</p>
-        <p className="font-display text-xl font-bold mb-2">{prompt.mechanic} just hit {prompt.count}!</p>
-        <p className="text-sm mb-5" style={{ color: COLORS.inkDim }}>
-          {prompt.count} completed work orders — that's a big one. Want to add a personal note for the team feed?
-        </p>
-        <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={`e.g. "Proud of the work you've put in this year, ${prompt.mechanic}!"`}
-          rows={3}
-          className="w-full rounded-lg px-4 py-3 text-base focus:outline-none focus:ring-2 resize-none mb-4"
-          style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
-        />
-        <div className="flex flex-col gap-2">
-          <Btn onClick={() => onSubmit(text)}>Post shoutout</Btn>
-          <Btn variant="ghost" onClick={onSkip}>Skip — use a default message</Btn>
-        </div>
-      </div>
     </div>
   );
 }
@@ -5926,7 +5886,6 @@ function SidebarMenu({ show, onClose, mechanic, isAdmin, isSafety, isForeman, sh
             {!isAdmin && item('🦺', 'Safety', () => onNavigate('safety'))}
             {isAdmin && item('🔢', 'Unit Numbers', () => onNavigate('units'))}
             {isAdmin && item('📍', 'Block Numbers', () => onNavigate('blocks'))}
-            {!isProduction && item('🎉', t('shoutouts'), () => onNavigate('shoutouts'))}
             {!isProduction && item('📋', t('checklists'), () => onNavigate('checklists'))}
             {(!isProduction || isAdmin) && item('🛢️', 'Oil Changes', () => onNavigate('oilChanges'))}
             {item('⚙️', 'Settings', () => onNavigate('settings'))}
@@ -8718,10 +8677,6 @@ async function saveTimesheetApprovals(approvals) {
   try { await firebase.database().ref('timesheetApprovals').set(approvals); } catch (e) { console.error('save timesheet approvals failed', e); }
 }
 
-async function saveMilestonesCelebrated(data) {
-  try { await firebase.database().ref('milestonesCelebrated').set(data); } catch (e) { console.error('save milestones failed', e); }
-}
-
 // Firebase Authentication requires an email address, so each mechanic gets a
 // made-up one behind the scenes — nobody needs to know or use this email,
 // it's just how Firebase identifies their real, secure login.
@@ -8890,12 +8845,6 @@ async function saveCustomPdtStrings(data) {
 async function saveCustomPdtJokes(data) {
   await firebase.database().ref('customPdtJokes').set(stripUndefined(data));
 }
-
-// Small milestones celebrate themselves automatically. Big ones prompt the
-// admin for a personal note so they feel like a bigger deal.
-const AUTO_MILESTONES = [5, 10];
-const BIG_MILESTONES = [50, 100, 150, 200, 250, 300, 400, 500];
-const ALL_MILESTONES = [...AUTO_MILESTONES, ...BIG_MILESTONES];
 
 // One-way hash so raw PINs are never stored or sent anywhere in plain text.
 async function sha256Hex(text) {
@@ -16465,7 +16414,7 @@ function PrintableWorkOrder({ order, activeUnit, t, lang, getAssignedMechanics, 
           {notes.slice().reverse().map((n) => (
             <div key={n.id} style={{ marginBottom: 10 }}>
               <p className="text-xs" style={{ color: '#6B6250' }}>
-                {n.type === 'shoutout' ? '🎉 ' : ''}{n.author} · {new Date(n.ts).toLocaleString(undefined, { timeZone: APP_TZ })}{n.edited ? ' (edited)' : ''}
+                {n.author} · {new Date(n.ts).toLocaleString(undefined, { timeZone: APP_TZ })}{n.edited ? ' (edited)' : ''}
               </p>
               <p className="text-sm whitespace-pre-wrap">{n.text}</p>
             </div>
@@ -17612,16 +17561,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [editingOrderChecklistId, setEditingOrderChecklistId] = useState(null);
   const [showFireworks, setShowFireworks] = useState(false);
-  const [milestonesCelebrated, setMilestonesCelebrated] = useState({});
-  const [milestonePrompt, setMilestonePrompt] = useState(null); // { mechanic, count, orderId }
-
-  useEffect(() => {
-    const ref = firebase.database().ref('milestonesCelebrated');
-    const onVal = ref.on('value', (snap) => {
-      setMilestonesCelebrated(snap.val() || {});
-    });
-    return () => ref.off('value', onVal);
-  }, []);
   const [timesheetApprovals, setTimesheetApprovals] = useState({});
   const [tsWeekOffset, setTsWeekOffset] = useState(0);
   const [showWeekTable, setShowWeekTable] = useState(false);
@@ -22782,46 +22721,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMechanic]);
 
-  // Detect completed-work-order milestones per mechanic. Small ones celebrate
-  // themselves automatically; big ones wait for the admin to personalize them.
-  useEffect(() => {
-    if (!currentMechanic || mechanics.length === 0) return;
-    mechanics.forEach((m) => {
-      const doneOrders = orders.filter((o) => o.status === 'Done' && getAssignedMechanics(o).includes(m));
-      const count = doneOrders.length;
-      if (count === 0) return;
-      const already = milestonesCelebrated[m] || [];
-      const nextMilestone = ALL_MILESTONES.find((n) => n <= count && !already.includes(n));
-      if (!nextMilestone) return;
-      const latestOrder = doneOrders.slice().sort((a, b) => (b.dateCreated || '').localeCompare(a.dateCreated || ''))[0];
-      if (!latestOrder) return;
-
-      if (BIG_MILESTONES.includes(nextMilestone)) {
-        if (isAdmin && !milestonePrompt) {
-          setMilestonePrompt({ mechanic: m, count: nextMilestone, orderId: latestOrder.id });
-        }
-      } else {
-        const nextCelebrated = { ...milestonesCelebrated, [m]: [...already, nextMilestone] };
-        setMilestonesCelebrated(nextCelebrated);
-        saveMilestonesCelebrated(nextCelebrated);
-        addNote(latestOrder.id, `🎉 ${m} just completed their ${nextMilestone}th work order! Great work.`, 'shoutout');
-      }
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orders, mechanics, currentMechanic]);
-
-  const resolveMilestonePrompt = async (customText) => {
-    if (!milestonePrompt) return;
-    const { mechanic, count, orderId } = milestonePrompt;
-    const message = (customText || '').trim() || `🎉 ${mechanic} just hit ${count} completed work orders! Incredible work.`;
-    await addNote(orderId, message, 'shoutout');
-    const already = milestonesCelebrated[mechanic] || [];
-    const next = { ...milestonesCelebrated, [mechanic]: [...already, count] };
-    setMilestonesCelebrated(next);
-    await saveMilestonesCelebrated(next);
-    setMilestonePrompt(null);
-  };
-
   const [timeClockActionPending, setTimeClockActionPending] = useState(false);
 
   // These buttons react to live data from Firebase, and on a weak signal
@@ -24332,11 +24231,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           }}
           onSkip={() => setShowClockInPrompt(false)}
           t={t}
-        />
-        <MilestonePromptOverlay
-          prompt={milestonePrompt}
-          onSubmit={(text) => resolveMilestonePrompt(text)}
-          onSkip={() => resolveMilestonePrompt('')}
         />
         <div className="max-w-5xl mx-auto">
           <div className="flex items-start justify-between mb-10">
@@ -27917,71 +27811,6 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     );
   }
 
-  // ---------- TEAM SHOUTOUTS ----------
-  if (screen === 'shoutouts') {
-    const allShoutouts = [];
-    orders.forEach((o) => {
-      (o.notes || []).forEach((n) => {
-        if (n.type === 'shoutout') {
-          allShoutouts.push({ ...n, orderId: o.id, orderUnit: o.unit, orderDescription: getLocalizedText(o.description, lang) });
-        }
-      });
-    });
-    allShoutouts.sort((a, b) => new Date(b.ts) - new Date(a.ts));
-
-    return (
-      <div style={{ background: COLORS.bg, color: COLORS.ink, minHeight: '100vh' }} className="font-body p-5 sm:p-8">
-        {FONT_STYLE}
-        <OfflineBanner isOnline={isOnline} pendingCount={pendingWriteCount} />
-        <LowVoltageBanner lowUnits={lowVoltageUnits} />
-        <OilOverdueBanner overdueUnits={oilBannerUnits} />
-        <div className="max-w-2xl mx-auto">
-          <button onClick={() => setScreen(landingScreenFor(currentMechanic))} className="font-display text-xs uppercase tracking-wider mb-6 focus:outline-none hover:opacity-70 transition-opacity" style={{ color: COLORS.inkDim }}>
-            {t('backToBoard')}
-          </button>
-          <h1 className="font-display text-3xl font-bold mb-2">🎉 Team Shoutouts</h1>
-          <p className="text-sm mb-8" style={{ color: COLORS.inkDim }}>
-            Give credit where it's due — tap into any work order and check "Make this a shoutout" on a note.
-          </p>
-
-          {allShoutouts.length === 0 ? (
-            <div className="rounded-lg p-10 text-center" style={{ background: COLORS.surface, border: `2px dashed ${COLORS.line}` }}>
-              <p className="text-base mb-2" style={{ color: COLORS.inkDim }}>No shoutouts yet</p>
-              <p className="text-sm" style={{ color: COLORS.line }}>Be the first to give someone credit for a job well done.</p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {allShoutouts.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => {
-                    const order = orders.find((o) => o.id === s.orderId);
-                    if (order) {
-                      setActiveUnit(order.unit);
-                      setActiveOrderId(order.id);
-                      setScreen('order');
-                    }
-                  }}
-                  className="w-full text-left rounded-lg p-4 transition-all hover:scale-102"
-                  style={{ background: 'rgba(127,163,126,0.14)', border: `1px solid ${COLORS.accent}` }}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="font-display font-semibold text-sm" style={{ color: COLORS.accent }}>🎉 {s.author}</span>
-                    <span className="font-mono text-xs" style={{ color: COLORS.line }}>{new Date(s.ts).toLocaleDateString(undefined, { timeZone: APP_TZ })}</span>
-                  </div>
-                  <p className="text-base mb-2">{s.text}</p>
-                  <p className="text-xs font-mono" style={{ color: COLORS.inkDim }}>
-                    {s.orderUnit} — {s.orderDescription || t('workOrder')}
-                  </p>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
   // ---------- MAPS ----------
   if (screen === 'maps') {
     const publicMaps = [...maps, ...localMaps].filter((m) => m.isPublic);
@@ -31383,7 +31212,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       menu.push('Maps', 'Highway Map');
       if (!adm) menu.push('Safety');
       if (adm) menu.push('Unit Numbers', 'Block Numbers');
-      if (!prod) menu.push('Shout-outs', 'Checklists');
+      if (!prod) menu.push('Checklists');
       if (!prod || adm) menu.push('Oil Changes');
       menu.push('Settings');
       if (n === DIAGNOSTICS_OWNER) menu.push('Diagnostics');
@@ -34002,19 +33831,17 @@ function NoteCard({ note, isEditing, canEdit, onEdit, onCancel, onSave, onDelete
     );
   }
 
-  const isShoutout = note.type === 'shoutout';
-
   return (
     <div
       className="rounded-lg p-4"
       style={{
-        background: isShoutout ? 'rgba(127,163,126,0.14)' : COLORS.surface,
-        border: `1px solid ${isShoutout ? COLORS.accent : COLORS.line}`,
+        background: COLORS.surface,
+        border: `1px solid ${COLORS.line}`,
       }}
     >
       <div className="flex items-center justify-between mb-2">
         <span className="font-display font-semibold text-sm" style={{ color: COLORS.accent }}>
-          {isShoutout ? '🎉' : '💬'} {note.author}
+          💬 {note.author}
         </span>
         <div className="flex items-center gap-3">
           <span className="font-mono text-xs" style={{ color: COLORS.line }}>
@@ -34064,37 +33891,26 @@ function NoteCard({ note, isEditing, canEdit, onEdit, onCancel, onSave, onDelete
 function NoteForm({ onSubmit, t }) {
   const tr = t || ((k) => translations.en[k] || k);
   const [text, setText] = useState('');
-  const [isShoutout, setIsShoutout] = useState(false);
   return (
     <div>
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={isShoutout ? tr('shoutoutPlaceholder') : tr('statusPlaceholder')}
+        placeholder={tr('statusPlaceholder')}
         rows={2}
         className="w-full rounded-lg px-4 py-3 text-base focus:outline-none focus:ring-2 resize-none mb-2"
         style={{
-          background: isShoutout ? 'rgba(127,163,126,0.12)' : COLORS.surface,
+          background: COLORS.surface,
           color: COLORS.ink,
-          border: `1px solid ${isShoutout ? COLORS.accent : COLORS.line}`,
+          border: `1px solid ${COLORS.line}`,
         }}
       />
-      <div className="flex items-center justify-between gap-2">
-        <label className="flex items-center gap-2 cursor-pointer text-sm" style={{ color: isShoutout ? COLORS.accent : COLORS.inkDim }}>
-          <input
-            type="checkbox"
-            checked={isShoutout}
-            onChange={(e) => setIsShoutout(e.target.checked)}
-            className="w-4 h-4"
-            style={{ accentColor: COLORS.accent }}
-          />
-          {tr('makeShoutout')}
-        </label>
+      <div className="flex items-center justify-end gap-2">
         <Btn
-          onClick={() => { onSubmit(text, isShoutout ? 'shoutout' : 'note'); setText(''); setIsShoutout(false); }}
+          onClick={() => { onSubmit(text, 'note'); setText(''); }}
           disabled={!text.trim()}
         >
-          {isShoutout ? tr('postShoutout') : tr('post')}
+          {tr('post')}
         </Btn>
       </div>
     </div>
