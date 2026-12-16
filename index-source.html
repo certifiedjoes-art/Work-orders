@@ -3471,7 +3471,7 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
     return new Date(`${dateStr}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`).toISOString();
   };
   const effectiveEnd = fixingDate && !isSwitch ? combineDateWithNowTime(clockOutDate) : new Date().toISOString();
-  const previewHoursRaw = Math.max(0, (new Date(effectiveEnd) - new Date(shift.start)) / 1000 / 60 / 60);
+  const previewHoursRaw = Math.max(0, (new Date(effectiveEnd) - new Date(shift.start)) / 1000 / 60 / 60 - shiftBreakHours(shift, effectiveEnd));
   const overCap = shiftIsCapped(shift.machine) && previewHoursRaw > SHIFT_MAX_HOURS;
   const bankedPreview = overCap ? Math.round((previewHoursRaw - SHIFT_MAX_HOURS) * 2) / 2 : 0;
   const previewHours = overCap ? SHIFT_MAX_HOURS : previewHoursRaw;
@@ -3507,6 +3507,9 @@ function ProductionClockOutReviewOverlay({ show, shift, mechanic, unitTypes, onC
             <button type="button" onClick={() => setFixingDate(true)} className="text-xs underline" style={{ color: COLORS.accent }}>
               Forgot to clock out yesterday or before? Fix the date
             </button>
+          )}
+          {shift.lunchStart && shift.lunchEnd && (
+            <div className="flex justify-between text-sm"><span style={{ color: COLORS.inkDim }}>Break</span><span>{fmtTime(shift.lunchStart)}–{fmtTime(shift.lunchEnd)}</span></div>
           )}
           {shift.block && (
             <div className="flex justify-between text-sm"><span style={{ color: COLORS.inkDim }}>Block</span><span>{shift.block}</span></div>
@@ -6465,9 +6468,10 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v517',
+  id: 'v518',
   items: [
     { text: 'After each update you will now see a short note like this one.' },
+    { text: 'Operators: there is now a Start Break / End Break button on your shift. Break time comes off your hours.' },
     { text: 'The app downloads less, to save data. Timesheets show this month and last month.' },
     { text: 'Admin and safety: tap "Load older" to see older records.', admin: true },
   ],
@@ -9114,7 +9118,16 @@ const SHIFT_CAPPED_MACHINES = ['WT1'];
 function shiftIsCapped(machine) { return SHIFT_CAPPED_MACHINES.includes(String(machine || '').trim().toUpperCase()); }
 function shiftBankedInHours(s) { return ((s && s.bankedIn) || []).reduce((a, b) => a + (parseFloat(b && b.hours) || 0), 0); }
 function shiftBankedOutHours(s) { return parseFloat(s && s.bankedOut) || 0; }
-function shiftRawHours(s) { return s && s.start && s.end ? Math.max(0, (new Date(s.end) - new Date(s.start)) / 3600000) : 0; }
+// Operator break (same lunchStart / lunchEnd fields as mechanics). Unpaid, so it comes off the shift.
+// Only the part inside the shift counts, and a break that was never ended is not taken off.
+function shiftBreakHours(s, endIso) {
+  const end = endIso || (s && s.end);
+  if (!s || !s.start || !end || !s.lunchStart || !s.lunchEnd) return 0;
+  const from = Math.max(new Date(s.lunchStart), new Date(s.start));
+  const to = Math.min(new Date(s.lunchEnd), new Date(end));
+  return to > from ? (to - from) / 3600000 : 0;
+}
+function shiftRawHours(s) { return s && s.start && s.end ? Math.max(0, (new Date(s.end) - new Date(s.start)) / 3600000 - shiftBreakHours(s)) : 0; }
 function shiftTotalHours(s) { return shiftRawHours(s) + shiftBankedInHours(s); }
 // The patch that closes a shift at endIso — capped at 15 h (excess banked) for capped machines.
 function shiftCapPatch(shift, endIso, allShifts) {
@@ -9124,10 +9137,12 @@ function shiftCapPatch(shift, endIso, allShifts) {
   const prior = (allShifts || []).filter((x) => x && x.id !== shift.id && x.employee === shift.employee && x.start && x.end && localDateFromIso(x.start) === day)
     .reduce((sum, x) => sum + shiftTotalHours(x), 0);
   const allowed = Math.max(0, SHIFT_MAX_HOURS - prior);
-  const raw = (new Date(endIso) - new Date(shift.start)) / 3600000;
+  const raw = (new Date(endIso) - new Date(shift.start)) / 3600000 - shiftBreakHours(shift, endIso);
   if (!(raw > allowed)) return { end: endIso };
   const banked = Math.round((raw - allowed) * 2) / 2;
-  return { end: new Date(new Date(shift.start).getTime() + allowed * 3600000).toISOString(), bankedOut: banked };
+  let capped = new Date(shift.start).getTime() + allowed * 3600000;
+  if (shift.lunchStart && new Date(shift.lunchStart).getTime() < capped) capped += shiftBreakHours(shift, endIso) * 3600000;
+  return { end: new Date(capped).toISOString(), bankedOut: banked };
 }
 // WT1 clock-in must match the driver log. Returns the log's first on-duty/driving
 // start for the day the shift began (ISO), or null when there's nothing to compare
@@ -16274,6 +16289,9 @@ function PrintableProductionShift({ shift, unitTypes }) {
 
       <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse', marginBottom: 12 }}>
         <tbody>
+          {shift.lunchStart && shift.lunchEnd && (
+            <tr><td style={{ padding: '3px 6px', color: '#555' }}>Break</td><td style={{ padding: '3px 6px' }}>{fmtTime(shift.lunchStart)} – {fmtTime(shift.lunchEnd)}</td></tr>
+          )}
           {shift.block && (
             <tr><td style={{ padding: '3px 6px', color: '#555' }}>Block</td><td style={{ padding: '3px 6px' }}>{shift.block}</td></tr>
           )}
@@ -16474,6 +16492,8 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
   const [clockOutDate, setClockOutDate] = useState(getLocalDatePart(shift.end) || getLocalDatePart(shift.start));
   const [clockInTime, setClockInTime] = useState(toLocalTime(shift.start));
   const [clockOutTime, setClockOutTime] = useState(toLocalTime(shift.end));
+  const [breakFrom, setBreakFrom] = useState(toLocalTime(shift.lunchStart));
+  const [breakTo, setBreakTo] = useState(toLocalTime(shift.lunchEnd));
 
   // Wrapped defensively — this exact spot has crashed before for reasons
   // that weren't reproducible through code review alone. Whatever the real
@@ -16514,8 +16534,22 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
               if (o.orderId) rec.orderId = o.orderId;
               downtimeLog.push(rec);
             }
+            // Break: keep the saved time if it wasn't touched; a time earlier than the clock-in is after midnight.
+            const breakPatch = {};
+            if (breakFrom !== toLocalTime(shift.lunchStart) || breakTo !== toLocalTime(shift.lunchEnd)) {
+              if (!breakFrom && !breakTo) { breakPatch.lunchStart = ''; breakPatch.lunchEnd = ''; }
+              else {
+                if (!breakFrom || (!breakTo && r.out)) { setSaveError('Break: put in when it started and when it ended, or clear both.'); return; }
+                let from = combineDateTime(clockInDate, breakFrom);
+                if (new Date(from) < new Date(startIso)) from = new Date(new Date(from).getTime() + 24 * 3600 * 1000).toISOString();
+                let to = breakTo ? combineDateTime(clockInDate, breakTo) : '';
+                while (to && new Date(to) <= new Date(from)) to = new Date(new Date(to).getTime() + 24 * 3600 * 1000).toISOString();
+                if (r.out && new Date(to) > new Date(r.out)) { setSaveError('Break has to be between clock in and clock out.'); return; }
+                breakPatch.lunchStart = from; breakPatch.lunchEnd = to;
+              }
+            }
             setSaveError('');
-            onSave({ start: startIso, end: r.out, downtimeLog, block, startHours, endHours, spruce, aspen, trees, loadCount, topPileCount, fuelLog, notes, extraTasks });
+            onSave({ ...breakPatch, start: startIso, end: r.out, downtimeLog, block, startHours, endHours, spruce, aspen, trees, loadCount, topPileCount, fuelLog, notes, extraTasks });
           };
   return (
     <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
@@ -16558,6 +16592,13 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
             <input type="time" value={clockOutTime} onChange={(e) => setClockOutTime(e.target.value)} className='rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2' style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
           </div>
         </label>
+        <div>
+          <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Break (leave empty if none)</span>
+          <div className="grid grid-cols-2 gap-2">
+            <input type="time" aria-label="Break start" value={breakFrom} onChange={(e) => setBreakFrom(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+            <input type="time" aria-label="Break end" value={breakTo} onChange={(e) => setBreakTo(e.target.value)} className="rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+          </div>
+        </div>
       </div>
       {activeType !== 'fuel' && activeType !== 'winch' && (
         <label className="block mb-3">
@@ -24932,7 +24973,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 const blank = blankProductionFields(openProductionShift, unitTypes);
                 if (blank.length) { alert(productionNumbersMessage(blank)); return; }
                 if (!(await checkClockInMatchesLog(openProductionShift))) return;
-                if (shiftIsCapped(openProductionShift.machine) && (new Date(iso) - new Date(openProductionShift.start)) / 3600000 > SHIFT_MAX_HOURS) {
+                if (shiftIsCapped(openProductionShift.machine) && shiftRawHours({ ...openProductionShift, end: iso }) > SHIFT_MAX_HOURS) {
                   alert(`That's more than ${SHIFT_MAX_HOURS} hours. Timesheets can't go over ${SHIFT_MAX_HOURS} hours, so enter the time you actually finished.`);
                   return;
                 }
@@ -24953,8 +24994,20 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 <div>
                   <p className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkDim }}>On shift since</p>
                   <p className="font-display text-lg font-bold">{fmtTime(openProductionShift.start)}</p>
+                  {openProductionShift.lunchStart && openProductionShift.lunchEnd && (
+                    <p className="text-xs font-mono" style={{ color: COLORS.inkDim }}>{t('breakLabel')}: {fmtTime(openProductionShift.lunchStart)} – {fmtTime(openProductionShift.lunchEnd)}</p>
+                  )}
                 </div>
+                {!openProductionShift.lunchStart && (
+                  <Btn variant="ghost" onClick={() => patchOpenProductionShift({ lunchStart: new Date().toISOString() })}>{t('startBreak')}</Btn>
+                )}
               </div>
+              {openProductionShift.lunchStart && !openProductionShift.lunchEnd && (
+                <div className="rounded-lg p-4 mb-5 text-center" style={{ background: COLORS.surface, border: `2px solid ${COLORS.progress}` }}>
+                  <p className="text-sm mb-3" style={{ color: COLORS.progress }}>{t('onBreakSince')} {fmtTime(openProductionShift.lunchStart)}</p>
+                  <Btn onClick={() => patchOpenProductionShift({ lunchEnd: new Date().toISOString() })}>{t('endBreak')}</Btn>
+                </div>
+              )}
               {/* Report downtime lives right under the shift header so it's
                   reachable without scrolling past every field. */}
               <div className="mb-5 -mt-2">
@@ -24993,7 +25046,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     <TextInput value={newBlockText} onChange={(e) => setNewBlockText(e.target.value)} placeholder="Add new block, e.g. 40-A" className="flex-1" />
                     <Btn onClick={async () => { await addBlock(newBlockText); patchOpenProductionShift({ block: newBlockText.trim() }); setNewBlockText(''); }} disabled={!newBlockText.trim()}>Add</Btn>
                   </div>
-                  <Btn variant="ghost" onClick={() => { if (!openProductionShift.block) { alert('Pick this block first, then switch to the next one.'); return; } setShowSwitchBlock(true); }} className="w-full mt-2">Switch Block</Btn>
+                  <Btn variant="ghost" onClick={() => { if (openProductionShift.lunchStart && !openProductionShift.lunchEnd) { alert('End your break first.'); return; } if (!openProductionShift.block) { alert('Pick this block first, then switch to the next one.'); return; } setShowSwitchBlock(true); }} className="w-full mt-2">Switch Block</Btn>
                 </Section>
               )}
 
@@ -25062,7 +25115,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 />
               </Section>
 
-              <div className="mt-6 flex gap-2">
+              <div className="mt-6 flex gap-2" style={openProductionShift.lunchStart && !openProductionShift.lunchEnd ? { display: 'none' } : undefined}>
                 {altOptionsFor(currentMechanic).length > 1 && (
                   <Btn variant="ghost" onClick={() => setShowSwitchMachine(true)} className="flex-1">🔄 Switch Machine</Btn>
                 )}
@@ -32574,6 +32627,7 @@ function ProductionShiftCard({ shift, unitTypes, isAdmin, onEdit, onConfirmHours
       <div className="flex flex-wrap gap-4 text-xs font-mono mb-1" style={{ color: COLORS.inkDim }}>
         <span>In {fmtTime(shift.start)}</span>
         <span>Out {shift.end ? fmtTime(shift.end) : '—'}</span>
+        {shift.lunchStart && <span>Break {fmtTime(shift.lunchStart)}–{shift.lunchEnd ? fmtTime(shift.lunchEnd) : (shift.end ? 'never ended (not taken off)' : 'now')}</span>}
       </div>
       {!shift.end && (
         <p className="text-xs font-mono mb-2" style={{ color: COLORS.accent }}>🟢 Still clocked in</p>
