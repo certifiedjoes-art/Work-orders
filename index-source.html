@@ -6468,9 +6468,9 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v519',
+  id: 'v520',
   items: [
-    { text: "Admin: a receipt now shows on that person's timesheet for the day, and you can fix its amount there.", admin: true },
+    { text: 'Wrong amount on a receipt you sent? Tap Edit amount under Your recent receipts. You have 7 days.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -11785,7 +11785,7 @@ function DayReceipts({ name, date }) {
   );
 }
 
-function ReceiptRow({ r }) {
+function ReceiptRow({ r, who, showDate, canEdit = true }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const save = () => {
@@ -11793,7 +11793,7 @@ function ReceiptRow({ r }) {
     if (!amount || isNaN(Number(amount)) || Number(amount) < 0) { alert('Type the amount as a number, like 45.20'); return; }
     if (amount !== String(r.amount || '')) {
       // Not awaited: with no signal the change is queued and sends later. The old amount is kept.
-      firebase.database().ref('receipts/' + r.id).update({ amount, previousAmount: r.amount || '', amountEditedBy: RECEIPT_ADMIN.who, amountEditedAt: Date.now() })
+      firebase.database().ref('receipts/' + r.id).update({ amount, previousAmount: r.amount || '', amountEditedBy: who || RECEIPT_ADMIN.who, amountEditedAt: Date.now() })
         .catch(() => alert("Couldn't change the amount. Try again."));
     }
     setEditing(false);
@@ -11801,11 +11801,11 @@ function ReceiptRow({ r }) {
   return (
     <div className="text-xs py-2" style={{ borderTop: `1px solid ${COLORS.line}` }}>
       <div className="flex items-center justify-between gap-2">
-        <span>{r.note || 'Receipt'}</span>
+        <span>{showDate ? `${fmtDate(r.date)}${r.note ? ` — ${r.note}` : ''}` : (r.note || 'Receipt')}</span>
         <span className="flex items-center gap-3" style={{ color: COLORS.inkDim }}>
-          {r.photoUrl && <a href={r.photoUrl} target="_blank" rel="noreferrer" style={{ color: COLORS.accent }}>Photo</a>}
+          {!showDate && r.photoUrl && <a href={r.photoUrl} target="_blank" rel="noreferrer" style={{ color: COLORS.accent }}>Photo</a>}
           <span>{r.amount ? `$${r.amount}` : 'no amount'}</span>
-          {!editing && <button type="button" className="underline" style={{ color: COLORS.accent }} onClick={() => { setValue(String(r.amount || '')); setEditing(true); }}>Edit amount</button>}
+          {canEdit && !editing && <button type="button" className="underline" style={{ color: COLORS.accent }} onClick={() => { setValue(String(r.amount || '')); setEditing(true); }}>Edit amount</button>}
         </span>
       </div>
       {editing && (
@@ -11882,10 +11882,7 @@ function ReceiptCard({ employee, receipts, saving, onSubmit }) {
         <div className="mt-3">
           <p className="text-xs mb-1" style={{ color: COLORS.inkDim }}>Your recent receipts</p>
           {mine.map((r) => (
-            <div key={r.id} className="flex items-center justify-between text-xs py-1" style={{ borderTop: `1px solid ${COLORS.line}` }}>
-              <span>{fmtDate(r.date)}{r.note ? ` — ${r.note}` : ''}</span>
-              <span style={{ color: COLORS.inkDim }}>{r.amount ? `$${r.amount}` : ''}</span>
-            </div>
+            <ReceiptRow key={r.id} r={r} who={employee} showDate canEdit={Date.now() - (r.createdAt || 0) < 7 * 86400000} />
           ))}
         </div>
       )}
