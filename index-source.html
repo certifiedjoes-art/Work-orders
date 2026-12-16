@@ -6803,6 +6803,43 @@ function ExtraWhat({ value, onChange, style }) {
     </div>
   );
 }
+// One saved extra task, with Edit for a wrong crossing number or hours.
+function ExtraTaskRow({ task, onSave, onRemove, bg }) {
+  const [editing, setEditing] = useState(false);
+  const [desc, setDesc] = useState('');
+  const [hours, setHours] = useState('');
+  const listed = EXTRA_TYPES.includes(extraParts(String(task.desc || '')).kind);
+  const ready = (listed ? extraComplete(desc) : !!desc.trim()) && parseFloat(hours) > 0;
+  const look = { background: COLORS.surface, color: COLORS.ink, border: `1px solid ${COLORS.line}` };
+  const box = { background: bg || COLORS.surface, border: `1px solid ${COLORS.line}` };
+  if (editing) {
+    return (
+      <div className="rounded-lg p-3" style={box}>
+        {listed
+          ? <ExtraWhat value={desc} onChange={setDesc} />
+          : <input type="text" value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={look} />}
+        <input type="number" inputMode="decimal" value={hours} onChange={(e) => setHours(e.target.value)} placeholder="Hours" className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={look} />
+        <div className="flex gap-4 text-sm">
+          <button type="button" disabled={!ready} className="underline" style={{ color: COLORS.accent, opacity: ready ? 1 : 0.5 }}
+            onClick={() => { onSave({ ...task, desc: desc.trim(), hours: parseFloat(hours) }); setEditing(false); }}>Save</button>
+          <button type="button" className="underline" style={{ color: COLORS.inkDim }} onClick={() => setEditing(false)}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-lg p-3 flex items-center justify-between gap-2" style={box}>
+      <span className="text-sm">{task.desc}</span>
+      <div className="flex items-center gap-3 shrink-0">
+        <span className="font-mono text-sm" style={{ color: COLORS.inkDim }}>{task.hours}h</span>
+        <button type="button" className="text-xs underline" style={{ color: COLORS.accent }}
+          onClick={() => { setDesc(String(task.desc || '')); setHours(String(task.hours || '')); setEditing(true); }}>Edit</button>
+        <button type="button" onClick={onRemove} style={{ color: '#E07A5F' }}>✕</button>
+      </div>
+    </div>
+  );
+}
+
 // Admin: the choices in that dropdown.
 function ExtraTypesEditor({ types, onSave }) {
   const [draft, setDraft] = useState('');
@@ -9289,7 +9326,7 @@ function Section({ label, children }) {
   );
 }
 
-function ExtraTasksEditor({ shift, onAdd, onRemove }) {
+function ExtraTasksEditor({ shift, onAdd, onRemove, onEdit }) {
   const [desc, setDesc] = useState('');
   const [hours, setHours] = useState('');
   return (
@@ -9297,13 +9334,7 @@ function ExtraTasksEditor({ shift, onAdd, onRemove }) {
       {(shift.extraTasks || []).length > 0 && (
         <div className="space-y-2 mb-2">
           {shift.extraTasks.map((t) => (
-            <div key={t.id} className="rounded-lg p-3 flex items-center justify-between" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
-              <span className="text-sm">{t.desc}</span>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-sm" style={{ color: COLORS.inkDim }}>{t.hours}h</span>
-                <button onClick={() => onRemove(t.id)} style={{ color: COLORS.inkDim }}>×</button>
-              </div>
-            </div>
+            <ExtraTaskRow key={t.id} task={t} onSave={onEdit} onRemove={() => onRemove(t.id)} />
           ))}
         </div>
       )}
@@ -16702,13 +16733,9 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
         {extraTasks.length > 0 && (
           <div className="space-y-2 mb-2">
             {extraTasks.map((t) => (
-              <div key={t.id} className="rounded-lg p-3 flex items-center justify-between" style={{ background: COLORS.surfaceRaised, border: `1px solid ${COLORS.line}` }}>
-                <span className="text-sm">{t.desc}</span>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-sm" style={{ color: COLORS.inkDim }}>{t.hours}h</span>
-                  <button onClick={() => setExtraTasks(extraTasks.filter((x) => x.id !== t.id))} style={{ color: '#E07A5F' }}>✕</button>
-                </div>
-              </div>
+              <ExtraTaskRow key={t.id} task={t} bg={COLORS.surfaceRaised}
+                onSave={(next) => setExtraTasks(extraTasks.map((x) => (x.id === next.id ? next : x)))}
+                onRemove={() => setExtraTasks(extraTasks.filter((x) => x.id !== t.id))} />
             ))}
           </div>
         )}
@@ -22289,6 +22316,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const next = [...(openProductionShift.extraTasks || []), { id: uid(), desc: desc.trim(), hours: parseFloat(hours) }];
     await patchOpenProductionShift({ extraTasks: next });
   };
+  const editExtraTask = async (task) => {
+    if (!openProductionShift) return;
+    await patchOpenProductionShift({ extraTasks: (openProductionShift.extraTasks || []).map((t) => (t.id === task.id ? task : t)) });
+  };
+
   const removeExtraTask = async (taskId) => {
     if (!openProductionShift) return;
     await patchOpenProductionShift({ extraTasks: (openProductionShift.extraTasks || []).filter((t) => t.id !== taskId) });
@@ -25039,7 +25071,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 </Section>
               )}
 
-              <ExtraTasksEditor shift={openProductionShift} onAdd={addExtraTask} onRemove={removeExtraTask} />
+              <ExtraTasksEditor shift={openProductionShift} onAdd={addExtraTask} onRemove={removeExtraTask} onEdit={editExtraTask} />
 
               <Section label="Notes">
                 <textarea
