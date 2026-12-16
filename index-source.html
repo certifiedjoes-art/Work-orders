@@ -6431,6 +6431,7 @@ const WHATS_NEW = {
   items: [
     { text: 'Typed the wrong crossing number or hours on an extra task? You can now edit it on your shift. You have 7 days.' },
     { text: 'Shout-outs have been removed.' },
+    { text: 'Approving timesheets: open one to see its total hours.', admin: true },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -7078,10 +7079,17 @@ function approvalItemSummary(it) {
       return `${fmtTime(all[0].start)}–${fmtTime(all[all.length - 1].end)} · ${fmtHours(total)} · ` + all.map((sh) => `${sh.machine || ''}${sh.block ? ' ' + sh.block : ''}`).join(' → ');
     }
     const sh = it.raw;
-    return `${sh.machine || ''}${sh.block ? ' · Block ' + sh.block : ''} · ${fmtTime(sh.start)}–${fmtTime(sh.end)}`;
+    return `${sh.machine || ''}${sh.block ? ' · Block ' + sh.block : ''} · ${fmtTime(sh.start)}–${fmtTime(sh.end)}` + (sh.start && sh.end ? ` · ${fmtHours(shiftTotalHours(sh))}` : '');
   }
   const l = it.raw;
   return `${fmtTime(l.start)}–${l.end ? fmtTime(l.end) : 'open'}${l.unit ? ' · ' + l.unit : ''}`;
+}
+// Hours on one approval item. null for driver logs, cook days and shifts still open.
+function approvalItemHours(it) {
+  if (it.kind === 'ts') return cookDayInfo(it.raw) || !it.raw.clockOut ? null : entryHours(it.raw);
+  if (it.kind !== 'prod') return null;
+  const done = (it.raws || [it.raw]).filter((sh) => sh.start && sh.end);
+  return done.length ? done.reduce((sum, sh) => sum + shiftTotalHours(sh), 0) : null;
 }
 function ApprovalStatusChip({ state }) {
   if (state.status === 'approved') return <span className="text-xs font-semibold" style={{ color: COLORS.done }}>✓ Approved{state.by ? ' by ' + state.by : ''}</span>;
@@ -7110,6 +7118,15 @@ function ApprovalsPage({ items, selectedId, onSelect, showApproved, onToggleShow
         <p className="font-display text-2xl font-bold mb-1">{selected.person}</p>
         <div className="mb-4"><ApprovalStatusChip state={selected.state} /></div>
         {approvalItemWarning(selected) && <p className="text-sm font-semibold mb-3" style={{ color: '#E07A5F' }}>{approvalItemWarning(selected)}</p>}
+        {approvalItemHours(selected) != null && (() => {
+          const sameDay = items.filter((it) => it.kind === selected.kind && it.person === selected.person && it.date === selected.date && approvalItemHours(it) != null);
+          return (
+            <div className="rounded-lg p-3 mb-3" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+              <p className="font-semibold">Total hours: {fmtHours(approvalItemHours(selected))}</p>
+              {sameDay.length > 1 && <p className="text-sm" style={{ color: COLORS.inkDim }}>Total for the day: {fmtHours(sameDay.reduce((sum, it) => sum + approvalItemHours(it), 0))}</p>}
+            </div>
+          );
+        })()}
         <div className="mb-4" key={selected.id}>{renderEditor ? renderEditor(selected) : null}</div>
         {counterparts.length > 0 && (
           <div className="flex gap-2 flex-wrap mb-4">
