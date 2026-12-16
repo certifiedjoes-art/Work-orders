@@ -6427,9 +6427,10 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v520',
+  id: 'v521',
   items: [
-    { text: 'Wrong amount on a receipt you sent? Tap Edit amount under Your recent receipts. You have 7 days.' },
+    { text: 'Typed the wrong crossing number or hours on an extra task? You can now edit it on your shift. You have 7 days.' },
+    { text: 'Shout-outs have been removed.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
