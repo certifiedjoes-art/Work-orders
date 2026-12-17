@@ -6446,11 +6446,9 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v522',
+  id: 'v523',
   items: [
-    { text: 'Maps: you can now add your own pin type with its own icon. Press and hold Drop a pin, then tap New pin type.' },
-    { text: 'Finished work orders now load only when you tap Show finished jobs. This saves data.' },
-    { text: 'Older records load when needed. Load older now adds one week each press.', admin: true },
+    { text: 'Removing someone now clocks them out, so no shift is left open.', admin: true },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -22748,6 +22746,34 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     setEditingShiftId(null);
   };
 
+  // Someone being removed can't clock out any more, so their open shifts are closed here.
+  // Asked straight from the database: an old open shift may not be loaded on this device.
+  // Open 16 hours or less: ends now. Longer than that was forgotten: ends where it started
+  // (no hours), so nobody gets paid for days. Either way it goes to approval and can be edited.
+  const clockOutRemoved = async (name) => {
+    const db = firebase.database();
+    const now = new Date();
+    const endFor = (start) => (now - new Date(start) <= 16 * 3600 * 1000 ? now.toISOString() : start);
+    try {
+      for (const [path, field, startKey, endKey] of [
+        ['timesheetEntries', 'mechanic', 'clockIn', 'clockOut'],
+        ['productionShiftRecords', 'employee', 'start', 'end'],
+      ]) {
+        const snap = await withTimeout(db.ref(path).orderByChild(field).equalTo(name).once('value'), 15000);
+        for (const [id, rec] of Object.entries(snap.val() || {})) {
+          if (!rec[startKey] || rec[endKey] || rec.dayType) continue;
+          const end = endFor(rec[startKey]);
+          const patch = { [endKey]: end };
+          if (rec.lunchStart && !rec.lunchEnd) patch.lunchEnd = end === rec[startKey] ? rec.lunchStart : end;
+          await withTimeout(db.ref(path + '/' + id).update(patch), 15000);
+          if (path === 'productionShiftRecords') await closeOpenTrackForShift(id, end);
+        }
+      }
+    } catch (e) {
+      alert(name + " was removed, but their clock couldn't be checked. Look under Clocked In Now.");
+    }
+  };
+
   const removeMechanic = async (name) => {
     // Only an admin can remove another admin. Removing someone only takes them
     // off the roster and ends their access — timesheets, production shifts,
@@ -22771,6 +22797,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
     await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
     setShowRemoveConfirm(null);
+    await clockOutRemoved(name);
   };
 
   const removeAllExceptSelf = async () => {
@@ -22786,6 +22813,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         await firebase.database().ref('roles/' + slug).remove().catch(() => {});
         await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
         await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
+        await clockOutRemoved(m);
       })
     );
     setShowRemoveAllConfirm(false);
