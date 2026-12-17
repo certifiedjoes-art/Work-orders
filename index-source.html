@@ -5466,6 +5466,16 @@ function FolderIcon({ size = 72 }) {
     </svg>
   );
 }
+// A mill map's name starts with its 4-digit block number: show it big, bold and in its own colour
+// (the same block number always gets the same colour) so it stands out when flicking through maps.
+const BLOCK_COLOURS = ['#FF3B30', '#FF9500', '#34C759', '#00C7BE', '#0A84FF', '#5E5CE6', '#BF5AF2', '#FF2D55', '#8BC800', '#E91E8C'];
+function MapTitle({ name, plain }) {
+  const m = /^(\d{4})(.*)$/s.exec(name || '');
+  if (!m) return <>{name}</>;
+  const colour = BLOCK_COLOURS[((parseInt(m[1], 10) * 37) % 101) % BLOCK_COLOURS.length];
+  return <><span style={{ fontSize: '1.3em', fontWeight: 800, color: plain ? 'inherit' : colour, marginRight: 2 }}>{m[1]}</span>{m[2]}</>;
+}
+
 function FolderTile({ name, count, onOpen, children }) {
   return (
     <div className="flex flex-col items-center text-center" style={{ minWidth: 0 }}>
@@ -6458,6 +6468,7 @@ const WHATS_NEW = {
   items: [
     { text: 'Removing someone now clocks them out, so no shift is left open.', admin: true },
     { text: 'Maps: your blue dot glides smoothly, and turns into an arrow pointing the way you are walking.' },
+    { text: 'Maps: the 4-digit block number is big, bold and in its own colour, and you can search maps by block number.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -17692,6 +17703,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [mapUnit, setMapUnit] = useState(() => cacheGet('mapUnit', 'feet'));
   const [showMapSettings, setShowMapSettings] = useState(false);
   const [showMapPicker, setShowMapPicker] = useState(false);
+  const [mapQuery, setMapQuery] = useState('');
   const [pickerFolderId, setPickerFolderId] = useState(null); // folder page open inside the map picker
   const [selectedPinType, setSelectedPinType] = useState(() => cacheGet('selectedPinType', 'hazard'));
   const [showPinTypePicker, setShowPinTypePicker] = useState(false);
@@ -28447,7 +28459,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                   className="flex items-center gap-2 rounded-lg px-3 py-2 mb-2 max-w-full"
                   style={{ background: 'rgba(27,31,25,0.85)', border: `1px solid ${COLORS.line}` }}
                 >
-                  <span className="font-display font-bold text-base truncate">🗺️ {currentMap.name}</span>
+                  <span className="font-display font-bold text-base truncate">🗺️ <MapTitle name={currentMap.name} /></span>
                   {publicMaps.length > 1 && <span style={{ color: COLORS.inkDim }}>▾</span>}
                 </button>
 
@@ -28515,7 +28527,15 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     )}
                     <button onClick={() => { setShowMapPicker(false); setPickerFolderId(null); }} className="text-2xl" style={{ color: COLORS.inkDim }}>{pickerFolder ? '' : '✕'}</button>
                   </div>
-                  {!pickerFolder && pickerFolders.length > 0 && (
+                  <input
+                    type="search"
+                    value={mapQuery}
+                    onChange={(e) => setMapQuery(e.target.value)}
+                    placeholder="Search block number or map name"
+                    className="w-full rounded-lg p-3 mb-3"
+                    style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                  />
+                  {!mapQuery.trim() && !pickerFolder && pickerFolders.length > 0 && (
                     <div className="grid gap-3 pb-4" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))' }}>
                       {pickerFolders.map((f) => (
                         <FolderTile key={f.id} name={f.name} count={publicMaps.filter((m) => m.folderId === f.id).length} onOpen={() => setPickerFolderId(f.id)} />
@@ -28523,10 +28543,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                     </div>
                   )}
                   <div className="space-y-2">
-                    {pickerMaps.map((m) => (
+                    {(mapQuery.trim() ? publicMaps.filter((m) => (m.name || '').toLowerCase().includes(mapQuery.trim().toLowerCase())) : pickerMaps).map((m) => (
                       <button
                         key={m.id}
-                        onClick={() => { setSelectedMapId(m.id); setShowMapPicker(false); setPickerFolderId(null); }}
+                        onClick={() => { setSelectedMapId(m.id); setShowMapPicker(false); setPickerFolderId(null); setMapQuery(''); }}
                         className="w-full text-left rounded-lg p-3 flex items-center justify-between"
                         style={{
                           background: currentMap.id === m.id ? COLORS.accent : COLORS.surfaceRaised,
@@ -28534,7 +28554,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                           border: `1px solid ${COLORS.line}`,
                         }}
                       >
-                        <span className="font-display font-semibold">{m.name}</span>
+                        <span className="font-display font-semibold"><MapTitle name={m.name} plain={currentMap.id === m.id} /></span>
                         <span className="flex items-center gap-2">
                           {m.isDefault && <span className="text-xs">default</span>}
                           {(() => {
