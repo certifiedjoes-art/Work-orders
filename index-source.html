@@ -4555,9 +4555,17 @@ function MapCanvas({
       })}
 
       {myPosition && (
-        <g transform={`translate(${myPosition.px}, ${myPosition.py})`} style={{ pointerEvents: 'none' }}>
-          <circle r="9" fill="#4285F4" fillOpacity="0.25" />
-          <circle r="6" fill="#4285F4" stroke="#fff" strokeWidth="2" />
+        <g style={{ pointerEvents: 'none', transform: `translate(${myPosition.px}px, ${myPosition.py}px)`, transition: 'transform 1s linear' }}>
+          {myPosition.angle === null || myPosition.angle === undefined ? (
+            <>
+              <circle r="9" fill="#4285F4" fillOpacity="0.25" />
+              <circle r="6" fill="#4285F4" stroke="#fff" strokeWidth="2" />
+            </>
+          ) : (
+            <g style={{ transform: `rotate(${myPosition.angle}deg)`, transition: 'transform 0.4s ease-out' }}>
+              <path d="M0,-11 L8,9 L0,4.5 L-8,9 Z" fill="#4285F4" stroke="#fff" strokeWidth="2" strokeLinejoin="round" />
+            </g>
+          )}
         </g>
       )}
     </svg>
@@ -6449,6 +6457,7 @@ const WHATS_NEW = {
   id: 'v523',
   items: [
     { text: 'Removing someone now clocks them out, so no shift is left open.', admin: true },
+    { text: 'Maps: your blue dot glides smoothly, and turns into an arrow pointing the way you are walking.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -21587,7 +21596,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     if (screen !== 'highwayMap' && screen !== 'maps') return;
     if (!navigator.geolocation) return;
     const watchId = navigator.geolocation.watchPosition(
-      (pos) => setMyLiveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      (pos) => setMyLiveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude, heading: pos.coords.heading, speed: pos.coords.speed }),
       () => {}, // denied or unavailable — just leave the marker off, no error shown
       { enableHighAccuracy: true, maximumAge: 0 }
     );
@@ -28155,7 +28164,16 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       ? (() => {
           const px = latLngToPixel(currentMap, myLiveLocation.lat, myLiveLocation.lng);
           if (!px || px.px < 0 || px.px > currentMap.imageWidth || px.py < 0 || px.py > currentMap.imageHeight) return null;
-          return px;
+          // While walking, work out which way "forward" points on the picture itself.
+          let angle = null;
+          const h = myLiveLocation.heading;
+          if (typeof h === 'number' && !isNaN(h) && myLiveLocation.speed > 0.7) {
+            const r = h * Math.PI / 180;
+            const ahead = latLngToPixel(currentMap, myLiveLocation.lat + 0.0001 * Math.cos(r),
+              myLiveLocation.lng + 0.0001 * Math.sin(r) / Math.max(Math.cos(myLiveLocation.lat * Math.PI / 180), 0.1));
+            if (ahead) angle = Math.atan2(ahead.px - px.px, -(ahead.py - px.py)) * 180 / Math.PI;
+          }
+          return { ...px, angle };
         })()
       : null;
     // Centering button: works while the user is on the map or within ~2 miles
