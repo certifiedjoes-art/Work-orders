@@ -6449,6 +6449,8 @@ const WHATS_NEW = {
   id: 'v522',
   items: [
     { text: 'Maps: you can now add your own pin type with its own icon. Press and hold Drop a pin, then tap New pin type.' },
+    { text: 'Finished work orders now load only when you tap Show finished jobs. This saves data.' },
+    { text: 'Older records load when needed. Load older now adds one week each press.', admin: true },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -17718,6 +17720,32 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return () => apRef.off('value', onAp);
   }, []);
 
+  // How far back each phone loads (database cost). Crew: about a week. Admin and safety: two
+  // weeks. Screens that need more (approvals, timesheets, payroll, banked hours, production
+  // chart) switch to this month and last month, and stay that way until sign-out. "Load older"
+  // adds one more week each press. Finished work orders only load when asked for.
+  const seesAll = !!currentMechanic && (admins.includes(currentMechanic) || roles[slugForMechanic(currentMechanic)] === 'safety');
+  const [wideShifts, setWideShifts] = useState(false);
+  const [wideInspections, setWideInspections] = useState(false);
+  const [olderWeeks, setOlderWeeks] = useState(0);
+  const [showDone, setShowDone] = useState(false);
+  const daysAgo = (n) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - n); return d; };
+  const needsWideShifts = ['approvals', 'timesheets', 'team', 'myTimesheets', 'bankedHours', 'prodChart'].includes(screen)
+    || (screen === 'admin' && !!expandedAdmin && !['clocked', 'employees', 'preTrips'].includes(expandedAdmin))
+    || (!!mySummaryStart && mySummaryStart < localDateStr(daysAgo(7)));
+  const needsWideInspections = screen === 'approvals' || (screen === 'admin' && ['preTrips', 'driverLog', 'payroll', 'billing'].includes(expandedAdmin));
+  useEffect(() => { if (needsWideShifts) setWideShifts(true); }, [needsWideShifts]);
+  useEffect(() => { if (needsWideInspections) setWideInspections(true); }, [needsWideInspections]);
+  const shiftStart = new Date(wideShifts ? recentCutoffDate().setHours(0, 0, 0, 0) : daysAgo(seesAll ? 14 : 8).getTime());
+  shiftStart.setDate(shiftStart.getDate() - olderWeeks * 7);
+  const shiftFrom = shiftStart.getTime().toString(36);
+  const logStart = new Date(recentCutoffDate().setHours(0, 0, 0, 0));
+  logStart.setDate(logStart.getDate() - olderWeeks * 7);
+  const logFrom = logStart.getTime().toString(36);
+  const inspFrom = wideInspections || olderWeeks ? logFrom : daysAgo(2).getTime().toString(36);
+  // Winch truck people need all of their own shifts, because banked hours add up over time.
+  const hasCappedShifts = productionShifts.some((x) => x.employee === currentMechanic && shiftIsCapped(x.machine));
+
   useEffect(() => {
     // Reads from the new per-record collection now — see the timesheet
     // restructuring notes near saveTimesheetEntryRecord. Firebase returns
@@ -17732,19 +17760,28 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     setTimesheetsReady(false);
     if (isLowData() && !currentMechanic) return undefined;
     const tsRef = isLowData() ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic)
-      : (historyAll ? tsBase : tsBase.orderByKey().startAt(recentKey()));
+      : (historyAll ? tsBase : tsBase.orderByKey().startAt(shiftFrom));
+    // Your own newest entries always come too, so an older open shift is never missed.
+    const tsOwnRef = (!isLowData() && !historyAll && currentMechanic && !seesAll)
+      ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic) : null;
     let onTs = null;
+    let onTsOwn = null;
+    let main = null;
+    let own = null;
+    const publish = () => {
+      if (!main || (tsOwnRef && !own)) return; // never replace the saved copy with only part of the list
+      const val = applyPendingWrites('timesheets', Object.values({ ...own, ...main }));
+      setTimesheets(val);
+      cacheSet('timesheets', val);
+      setTimesheetsReady(true);
+    };
     (async () => {
       await selfHealMigration('timesheets', 'timesheetEntries', 'timesheet entries');
-      onTs = tsRef.on('value', (snap) => {
-        const val = applyPendingWrites('timesheets', Object.values(snap.val() || {}));
-        setTimesheets(val);
-        cacheSet('timesheets', val);
-        setTimesheetsReady(true);
-      });
+      onTs = tsRef.on('value', (snap) => { main = snap.val() || {}; publish(); });
+      if (tsOwnRef) onTsOwn = tsOwnRef.on('value', (snap) => { own = snap.val() || {}; publish(); });
     })();
-    return () => { if (onTs) tsRef.off('value', onTs); };
-  }, [isLowData() ? currentMechanic : null, historyAll]);
+    return () => { if (onTs) tsRef.off('value', onTs); if (onTsOwn) tsOwnRef.off('value', onTsOwn); };
+  }, [currentMechanic, seesAll, historyAll, shiftFrom]);
 
   useEffect(() => {
     const ref = firebase.database().ref('driverLogApprovals');
@@ -18587,16 +18624,16 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const base = firebase.database().ref('productionShiftRecords');
     if (isLowData() && !currentMechanic) return undefined;
     const ref = isLowData() ? lowDataPersonRef(base, 'employee', currentMechanic)
-      : (historyAll ? base : base.orderByKey().startAt(recentKey()));
-    // Banked hours add up over all time, so people also get all of their own shifts.
+      : (historyAll ? base : base.orderByKey().startAt(shiftFrom));
+    // Your own newest shifts always come too; all of them if banked hours apply to you.
     const ownRef = (!isLowData() && !historyAll && currentMechanic && !seesEveryone)
-      ? base.orderByChild('employee').equalTo(currentMechanic) : null;
+      ? (hasCappedShifts || wideShifts ? base.orderByChild('employee').equalTo(currentMechanic) : lowDataPersonRef(base, 'employee', currentMechanic)) : null;
     let on = null;
     let onOwn = null;
     let main = null;
-    let own = {};
+    let own = null;
     const publish = () => {
-      if (!main) return; // never replace the saved copy with only part of the list
+      if (!main || (ownRef && !own)) return; // never replace the saved copy with only part of the list
       const val = applyPendingWrites('productionShifts', Object.values({ ...own, ...main }));
       setProductionShifts(val);
       cacheSet('productionShifts', val);
@@ -18607,7 +18644,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       if (ownRef) onOwn = ownRef.on('value', (snap) => { own = snap.val() || {}; publish(); });
     })();
     return () => { if (on) ref.off('value', on); if (onOwn) ownRef.off('value', onOwn); };
-  }, [currentMechanic, historyAll, seesEveryone]);
+  }, [currentMechanic, historyAll, seesEveryone, shiftFrom, hasCappedShifts, wideShifts]);
 
   const [tickets, setTickets] = useState(null);
   useEffect(() => {
@@ -19809,6 +19846,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const canSeeLogs = accessKnown && (seesEveryone || isDriver);
 
   // Work order board and checklists: mechanics, admin and safety only.
+  const activeOrderRef = useRef(null);
+  activeOrderRef.current = screen === 'order' ? activeOrderId : null;
   useEffect(() => {
     if (!accessKnown) return undefined;
     if (!canBoard || isLowData()) {
@@ -19821,15 +19860,22 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const failed = (label) => (err) => {
       if (typeof showFatalError === 'function') showFatalError(`Couldn't load ${label} — ${err && err.message ? err.message : err}`);
     };
+    // "Done" sorts before "In Progress" and "Open", so this leaves finished ones on the server.
+    const ordersQuery = showDone ? ordersRef : ordersRef.orderByChild('status').startAt('I');
     let onOrders = null;
     let stopped = false;
     (async () => {
       await selfHealMigration('orders', 'workOrders', 'work orders');
       if (stopped) return;
-      onOrders = ordersRef.on('value', (snap) => {
+      onOrders = ordersQuery.on('value', (snap) => {
         const val = Object.values(snap.val() || {});
-        setOrders(val);
-        cacheSet('orders', val);
+        const openId = activeOrderRef.current;
+        setOrders((prev) => {
+          // Keep the order on screen if it was just marked Done, while finished ones load.
+          const held = !showDone && openId && !val.some((o) => o.id === openId) && prev.find((o) => o.id === openId);
+          if (held) setTimeout(() => setShowDone(true), 0);
+          return held ? [...val, held] : val;
+        });
         setOrdersLive(true);
       }, failed('work orders'));
     })();
@@ -19845,10 +19891,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     return () => {
       stopped = true;
       setOrdersLive(false);
-      if (onOrders) ordersRef.off('value', onOrders);
+      if (onOrders) ordersQuery.off('value', onOrders);
       templatesRef.off('value', onTemplates);
     };
-  }, [accessKnown, canBoard]);
+  }, [accessKnown, canBoard, showDone]);
 
   // Driver logs and pre-trips: the driver (last 30 days), admin and safety.
   useEffect(() => {
@@ -19860,13 +19906,14 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       cacheSet('preTripInspections', []);
       return undefined;
     }
-    const from = seesEveryone ? (historyAll ? null : recentKey()) : (Date.now() - 30 * 24 * 3600 * 1000).toString(36);
-    const scoped = (path) => {
+    const monthAgo = daysAgo(30).getTime().toString(36);
+    const scoped = (path, from) => {
       const base = firebase.database().ref(path);
       return from ? base.orderByKey().startAt(from) : base;
     };
-    const logRef = scoped('driverLogRecords');
-    const inspRef = scoped('inspectionRecords');
+    const logRef = scoped('driverLogRecords', seesEveryone ? (historyAll ? null : logFrom) : monthAgo);
+    // Office: pre-trips from the last two days (the 24-hour check) until a screen asks for more.
+    const inspRef = scoped('inspectionRecords', seesEveryone ? (historyAll ? null : (isDriver ? logFrom : inspFrom)) : monthAgo);
     let onLog = null;
     let onInsp = null;
     let stopped = false;
@@ -19891,7 +19938,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       if (onLog) logRef.off('value', onLog);
       if (onInsp) inspRef.off('value', onInsp);
     };
-  }, [accessKnown, canSeeLogs, seesEveryone, historyAll]);
+  }, [accessKnown, canSeeLogs, seesEveryone, isDriver, historyAll, logFrom, inspFrom]);
 
   // What changed in this update, once per person (not in Diagnostics "View as").
   useEffect(() => {
@@ -19902,7 +19949,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
 
   // Banked hours totals for everyone need every shift ever.
   useEffect(() => { if (screen === 'bankedHours' && seesEveryone) setHistoryAll(true); }, [screen, seesEveryone]);
-  useEffect(() => { setHistoryAll(false); }, [currentMechanic]);
+  useEffect(() => { setHistoryAll(false); setWideShifts(false); setWideInspections(false); setOlderWeeks(0); setShowDone(false); }, [currentMechanic]);
 
   // One work order straight from the database, for people who don't load the board
   // (an operator closing their own downtime). Falls back to the phone's copy.
@@ -19913,6 +19960,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     } catch (e) {
       return (mustBeFresh && !canBoard) ? null : (orders.find((o) => o.id === id) || null);
     }
+  };
+
+  const finishedOrderExists = async (id) => {
+    try { return (await withTimeout(firebase.database().ref('workOrders/' + id).once('value'), 5000)).exists(); }
+    catch (e) { return true; } // can't tell (no signal): don't create, try again later
   };
 
   // The oil-overdue banner is for mechanics only: whoever is signed in and working as a mechanic
@@ -23672,6 +23724,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
           oilChangeDue: true,
           autoGenerated: true,
         };
+        if (await finishedOrderExists(autoId)) return;
         await saveOneOrder(order);
       })();
     });
@@ -23692,6 +23745,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       if (oilAutoInFlight.current[autoId]) return;
       oilAutoInFlight.current[autoId] = true;
       (async () => {
+        if (await finishedOrderExists(autoId)) return;
         const descriptionField = await buildLocalizedField(
           `Oil change due — ${timed.daysSince} days since last change (time-based reminder, ${timed.days} days).`,
           lang
@@ -24558,6 +24612,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               ) : (
                 <div className="space-y-3">{searchResults.map(renderOrderCard)}</div>
               )}
+              {!showDone && <div className="my-3"><Btn variant="ghost" onClick={() => setShowDone(true)}>Show finished jobs</Btn></div>}
             </div>
           ) : (
             <React.Fragment>
@@ -24749,6 +24804,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
             <Btn variant="ghost" onClick={() => setShowAddUnit((s) => !s)}>+ Add machine</Btn>
           </div>
 
+          {!showDone && <div className="my-3"><Btn variant="ghost" onClick={() => setShowDone(true)}>Show finished jobs</Btn></div>}
+
           {showAddUnit && (
             <div className="flex flex-col sm:flex-row gap-2 mb-5">
               <input
@@ -24807,7 +24864,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                       </div>
                       <div className="flex items-center justify-between text-sm">
                         <span style={{ color: COLORS.done }}>✓ {t('statusDone')}</span>
-                        <span className="font-semibold" style={{ color: COLORS.done }}>{c.Done}</span>
+                        <span className="font-semibold" style={{ color: COLORS.done }}>{showDone ? c.Done : '–'}</span>
                       </div>
                     </div>
                     {totalJobs > 0 && (
@@ -25823,7 +25880,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const olderButton = (seesEveryone && !isLowData()) ? (
     historyAll
       ? <p className="text-xs my-2" style={{ color: COLORS.inkDim }}>All history loaded.</p>
-      : <div className="my-2"><Btn variant="ghost" onClick={() => setHistoryAll(true)}>Load older (showing since {recentCutoffDate().toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })})</Btn></div>
+      : <div className="my-2"><Btn variant="ghost" onClick={() => setOlderWeeks(olderWeeks + 1)}>Load older (showing since {shiftStart.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })})</Btn></div>
   ) : null;
 
   if (screen === 'approvals') {
@@ -31904,6 +31961,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               t={t}
             />
           )}
+
+          {!showDone && <div className="my-3"><Btn variant="ghost" onClick={() => setShowDone(true)}>Show finished jobs</Btn></div>}
 
           {unitOrders.length === 0 ? (
             <div className="rounded-lg p-10 text-center mt-6" style={{ background: COLORS.surface, border: `2px dashed ${COLORS.line}` }}>
