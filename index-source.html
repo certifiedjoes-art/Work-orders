@@ -5047,18 +5047,37 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
       }
       return;
     }
+    // While you're moving the dot turns into a blue arrow pointing the way you're going.
+    const styleMe = (content) => {
+      const moving = myLocation.speed != null && myLocation.speed > 0.7 && myLocation.heading != null && !isNaN(myLocation.heading);
+      if (moving) {
+        content.style.background = 'transparent';
+        content.style.border = 'none';
+        content.style.boxShadow = 'none';
+        content.style.borderRadius = '0';
+        content.style.width = '28px';
+        content.style.height = '28px';
+        content.style.transform = 'rotate(' + myLocation.heading + 'deg)';
+        content.innerHTML = '<svg width="28" height="28" viewBox="-14 -14 28 28"><path d="M0,-11 L8,10 L0,5 L-8,10 Z" fill="#4285F4" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>';
+      } else {
+        content.innerHTML = '';
+        content.style.transform = '';
+        content.style.width = '20px';
+        content.style.height = '20px';
+        content.style.borderRadius = '50%';
+        content.style.background = '#4285F4';
+        content.style.border = '3px solid #fff';
+        content.style.boxShadow = '0 0 0 1px rgba(66,133,244,0.5), 0 1px 4px rgba(0,0,0,0.4)';
+      }
+    };
     if (myLocationMarkerRef.current) {
       myLocationMarkerRef.current.position = { lat: myLocation.lat, lng: myLocation.lng };
+      if (myLocationMarkerRef.current.content) styleMe(myLocationMarkerRef.current.content);
       return;
     }
     const { AdvancedMarkerElement } = google.maps.marker;
     const content = document.createElement('div');
-    content.style.width = '20px';
-    content.style.height = '20px';
-    content.style.borderRadius = '50%';
-    content.style.background = '#4285F4';
-    content.style.border = '3px solid #fff';
-    content.style.boxShadow = '0 0 0 1px rgba(66,133,244,0.5), 0 1px 4px rgba(0,0,0,0.4)';
+    styleMe(content);
     myLocationMarkerRef.current = new AdvancedMarkerElement({
       map: mapObjRef.current,
       position: { lat: myLocation.lat, lng: myLocation.lng },
