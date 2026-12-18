@@ -6469,6 +6469,7 @@ const WHATS_NEW = {
     { text: 'Removing someone now clocks them out, so no shift is left open.', admin: true },
     { text: 'Maps: your blue dot glides smoothly, and turns into an arrow pointing the way you are walking.' },
     { text: 'Maps: the 4-digit block number is big, bold and in its own colour, and you can search maps by block number.' },
+    { text: 'Grader: list every block you graded with its hours (camp yard is not billed). The hours have to add up to your shift before you clock out.' },
   ],
 };
 function showWhatsNew(person, isOffice) {
@@ -6904,6 +6905,30 @@ function ExtraTypesEditor({ types, onSave }) {
 // ---- Extra billable hours: buncher, skidder and cat operators must answer ---
 const EXTRA_ASK_TYPES = ['buncher', 'skidder', 'crawler'];
 const NO_EXTRA = { answer: '', added: [], desc: '', hours: '' };
+
+// ---- Grader: every hour is billed by block, except grading the camp yard ----
+// The grader lists the blocks worked, each with its hours. The rows live on the shift as graderBlocks;
+// the billable ones are also written into extraTasks (so billing, reports and printouts pick them up)
+// and the camp yard row stays out of billing. Rows have to add up to the shift's hours at clock-out.
+const GRADER_CAMP = 'Camp yard (not billable)';
+function graderPatch(shift, rows) {
+  const keep = (shift.extraTasks || []).filter((t) => !t.grader);
+  const billed = rows
+    .filter((r) => r.block && r.block !== GRADER_CAMP && parseFloat(r.hours) > 0)
+    .map((r) => ({ id: 'gb_' + r.id, desc: 'Block ' + r.block, hours: parseFloat(r.hours), grader: true }));
+  const firstBlock = (rows.find((r) => r.block && r.block !== GRADER_CAMP) || {}).block || '';
+  return { graderBlocks: rows, extraTasks: [...keep, ...billed], block: firstBlock };
+}
+function graderRowsTotal(rows) { return rows.reduce((sum, r) => sum + (parseFloat(r.hours) || 0), 0); }
+// Returns a message if the rows don't match the hours worked, otherwise ''.
+function graderMismatch(rows, workedHours) {
+  if (!rows.length) return 'Add the blocks you graded, with the hours for each, before clocking out.';
+  if (rows.some((r) => !r.block || !(parseFloat(r.hours) > 0))) return 'Every block needs its hours. Fill in or remove the empty lines.';
+  const total = graderRowsTotal(rows);
+  const rounded = Math.round(workedHours * 2) / 2;
+  if (Math.abs(total - workedHours) <= 0.25 || Math.abs(total - rounded) < 0.01) return '';
+  return `Your blocks add up to ${total.toFixed(2).replace(/\.?0+$/, '')} h but your shift is ${workedHours.toFixed(2).replace(/\.?0+$/, '')} h. Change the hours so they match (within 15 minutes).`;
+}
 function extraAnswered(v, existing) {
   if (v.desc.trim() || v.hours) return false; // half-typed job
   if (existing.length) return true;
@@ -22360,7 +22385,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const attemptProductionClockOut = async () => {
     if (!openProductionShift) return;
     const shiftType = machineType(openProductionShift.machine, unitTypes);
-    if (shiftType !== 'fuel' && shiftType !== 'winch' && !openProductionShift.block) {
+    if (shiftType === 'grader') {
+      const worked = Math.max(0, (Date.now() - new Date(openProductionShift.start)) / 3600000 - shiftBreakHours(openProductionShift, new Date().toISOString()));
+      const bad = graderMismatch(openProductionShift.graderBlocks || [], worked);
+      if (bad) { alert(bad); return; }
+    } else if (shiftType !== 'fuel' && shiftType !== 'winch' && !openProductionShift.block) {
       alert('Select or add a block number before clocking out.');
       return;
     }
@@ -25258,7 +25287,34 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 )}
               </Section>
 
-              {activeType !== 'fuel' && activeType !== 'winch' && (
+              {activeType === 'grader' && (() => {
+                const rows = openProductionShift.graderBlocks || [];
+                const setRows = (next) => patchOpenProductionShift(graderPatch(openProductionShift, next));
+                const workedNow = Math.max(0, (Date.now() - new Date(openProductionShift.start)) / 3600000 - shiftBreakHours(openProductionShift, new Date().toISOString()));
+                return (
+                  <Section label="Blocks worked (billable)">
+                    {rows.map((r) => (
+                      <div key={r.id} className="flex gap-2 mb-2 items-center">
+                        <Select value={r.block} onChange={(e) => setRows(rows.map((x) => (x.id === r.id ? { ...x, block: e.target.value } : x)))} className="flex-1">
+                          <option value="" disabled>Select block…</option>
+                          {blocks.map((b) => <option key={b} value={b}>{b}</option>)}
+                          <option value={GRADER_CAMP}>{GRADER_CAMP}</option>
+                        </Select>
+                        <TextInput type="number" inputMode="decimal" placeholder="Hours" value={r.hours} onChange={(e) => setRows(rows.map((x) => (x.id === r.id ? { ...x, hours: e.target.value } : x)))} style={{ width: 84 }} />
+                        <button type="button" onClick={() => setRows(rows.filter((x) => x.id !== r.id))} className="text-xl px-1" style={{ color: COLORS.inkDim }} aria-label="Remove block">✕</button>
+                      </div>
+                    ))}
+                    <Btn variant="ghost" onClick={() => setRows([...rows, { id: uid(), block: '', hours: '' }])} className="w-full">+ Add a block</Btn>
+                    <div className="flex gap-2 mt-2">
+                      <TextInput value={newBlockText} onChange={(e) => setNewBlockText(e.target.value)} placeholder="Add new block, e.g. 40-A" className="flex-1" />
+                      <Btn onClick={async () => { const nb = newBlockText.trim(); await addBlock(nb); setRows([...rows, { id: uid(), block: nb, hours: '' }]); setNewBlockText(''); }} disabled={!newBlockText.trim()}>Add</Btn>
+                    </div>
+                    <p className="text-xs mt-2" style={{ color: COLORS.inkDim }}>Blocks add up to {graderRowsTotal(rows).toFixed(2).replace(/\.?0+$/, '') || '0'} h. Shift so far: {workedNow.toFixed(2).replace(/\.?0+$/, '') || '0'} h. They have to match when you clock out.</p>
+                  </Section>
+                );
+              })()}
+
+              {activeType !== 'fuel' && activeType !== 'winch' && activeType !== 'grader' && (
                 <Section label="Block number">
                   <div className="flex gap-2">
                     <Select value={openProductionShift.block} onChange={(e) => patchOpenProductionShift({ block: e.target.value })} className="flex-1">
@@ -25326,7 +25382,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                 </Section>
               )}
 
-              <ExtraTasksEditor shift={openProductionShift} onAdd={addExtraTask} onRemove={removeExtraTask} onEdit={editExtraTask} />
+              {activeType !== 'grader' && <ExtraTasksEditor shift={openProductionShift} onAdd={addExtraTask} onRemove={removeExtraTask} onEdit={editExtraTask} />}
 
               <Section label="Notes">
                 <textarea
