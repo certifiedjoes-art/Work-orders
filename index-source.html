@@ -15653,9 +15653,14 @@ const DUTY_STATUS_ROWS = ['off', 'sleeper', 'driving', 'onDuty'];
 // reset at midnight.
 function computeDayGrids(log) {
   const shiftStart = new Date(log.start);
-  const shiftEnd = new Date(log.end || Date.now());
   const sorted = [...(log.statusChanges || [])].sort((a, b) => new Date(a.time) - new Date(b.time));
   if (sorted.length === 0) return [];
+  // The closing Off Duty can be stamped a minute after the log's saved end —
+  // count the log as ending at whichever is later, or the grid drops that
+  // Off Duty and draws the last On Duty status through to midnight.
+  const shiftEnd = log.end
+    ? new Date(Math.max(new Date(log.end).getTime(), new Date(sorted[sorted.length - 1].time).getTime()))
+    : new Date(Date.now());
 
   const days = [];
   let dayCursor = new Date(shiftStart);
@@ -16382,10 +16387,14 @@ function DriverLogEditCard({ log, trailers, isWeekApproved, onSave, onDelete, on
             const first = sorted[0];
             const firstFollowsStart = first && new Date(first.time).getTime() === new Date(log.start).getTime();
             const earlier = sorted.filter((c) => new Date(c.time).getTime() < newStartMs && !(firstFollowsStart && c.id === first.id));
-            const later = endChanged ? sorted.filter((c) => new Date(c.time).getTime() > newEndMs) : [];
+            // The closing Off Duty is the log's end — keep it lined up with the new time out (like the first entry follows the time in).
+            const closing = sorted.length > 1 ? sorted[sorted.length - 1] : null;
+            const closingFollowsEnd = !!(log.end && closing && (closing.note === 'Ending shift' || Math.abs(new Date(closing.time).getTime() - new Date(log.end).getTime()) <= 60000));
+            const later = endChanged ? sorted.filter((c) => new Date(c.time).getTime() > newEndMs && !(closingFollowsEnd && c.id === closing.id)) : [];
             if ((earlier.length || later.length) && !confirm('Some status entries fall outside the new time in / time out. They will stay as they are — fix them below if needed. Save anyway?')) return;
             onSave(patch);
             if (startChanged && firstFollowsStart && onUpdateChange) onUpdateChange(first.id, { time: patch.start });
+            if (endChanged && closingFollowsEnd && onUpdateChange) onUpdateChange(closing.id, { time: patch.end });
           }}>Save changes</Btn>
           <Btn variant="ghost" onClick={onCancel}>Cancel</Btn>
           {onDelete && <button onClick={() => setConfirmDelete(true)} className="text-xs underline ml-auto" style={{ color: '#E07A5F' }}>Delete log</button>}
@@ -22131,11 +22140,18 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     const log = driverLogs.find((l) => l.id === logId);
     if (!log) return;
     flagDriverLogDayChanged(logId);
+    // The closing Off Duty ("Ending shift") and the log's end are one moment —
+    // moving one moves the other, so the log can't end on a different day than its last entry.
+    const oldSorted = [...(log.statusChanges || [])].sort((a, b) => new Date(a.time) - new Date(b.time));
+    const lastOld = oldSorted[oldSorted.length - 1];
+    const wasClosing = !!(log.end && lastOld && lastOld.id === changeId && oldSorted.length > 1 && (lastOld.note === 'Ending shift' || Math.abs(new Date(lastOld.time) - new Date(log.end)) <= 60000));
     const nextChanges = (log.statusChanges || [])
       .map((c) => (c.id === changeId ? { ...c, ...patch } : c))
       .sort((a, b) => new Date(a.time) - new Date(b.time));
-    await patchOneDriverLog(logId, { statusChanges: nextChanges });
-    await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, statusChanges: nextChanges });
+    const logPatch = { statusChanges: nextChanges };
+    if (wasClosing && patch.time && nextChanges[nextChanges.length - 1].id === changeId) logPatch.end = new Date(patch.time).toISOString();
+    await patchOneDriverLog(logId, logPatch);
+    await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, ...logPatch });
   };
   const removeDriverStatusChange = async (logId, changeId) => {
     const log = driverLogs.find((l) => l.id === logId);
