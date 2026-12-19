@@ -1,0 +1,5 @@
+{"version":1,"regions":[
+{"id":"lacrete","name":"La Crete area","bounds":[-117.5,57.95,-116.3,58.55]},
+{"id":"slwab","name":"Slave Lake, Big Lakes and Wabasca","bounds":[-115.7,54.9,-113.2,56.35]}],
+"layers":{"hillshade":{"name":"Shaded hills","min":8,"max":12},"slope":{"name":"Slope colours","min":8,"max":12},"contours":{"name":"Contour lines","min":10,"max":13}},
+"source":"Natural Resources Canada CDEM, Open Government Licence - Canada"}

@@ -4922,6 +4922,59 @@ function FindUnitDropdown({ units, onPick, style }) {
 // cutblocks, fuel depot, etc.) plus live machine position markers, icon
 // chosen per machine type via MACHINE_ICONS. Loads the Maps JS API script
 // itself, once, the first time this screen is visited.
+
+// ---- Terrain overlays (shaded hills, slope colours, contour lines) ----
+// Tiles live in /terrain/<region>/<layer>/z/x/y.png; made from NRCan elevation data.
+const TERRAIN_REGIONS = [
+  { id: 'lacrete', bounds: [-117.5, 57.95, -116.3, 58.55] },
+  { id: 'slwab', bounds: [-115.7, 54.9, -113.2, 56.35] },
+];
+const TERRAIN_LAYERS = {
+  hillshade: { label: 'Shaded hills', min: 8, max: 12 },
+  slope: { label: 'Slope colours', min: 8, max: 12 },
+  contours: { label: 'Contour lines', min: 10, max: 13 },
+};
+function terrainTileUrl(layer, z, x, y) {
+  const L = TERRAIN_LAYERS[layer];
+  const n = Math.pow(2, z);
+  const lon = (x + 0.5) / n * 360 - 180;
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 0.5) / n))) * 180 / Math.PI;
+  const r = TERRAIN_REGIONS.find((q) => lon >= q.bounds[0] && lon <= q.bounds[2] && lat >= q.bounds[1] && lat <= q.bounds[3]);
+  if (!r) return null;
+  return 'terrain/' + r.id + '/' + layer + '/' + z + '/' + x + '/' + y + '.png';
+}
+// A Google Maps tile layer that also stretches the last real zoom level when you zoom in further.
+function makeTerrainMapType(layer) {
+  const L = TERRAIN_LAYERS[layer];
+  return {
+    tileSize: new google.maps.Size(256, 256),
+    getTile: (c, z, doc) => {
+      const el = doc.createElement('div');
+      el.style.width = '256px'; el.style.height = '256px'; el.style.overflow = 'hidden'; el.style.position = 'relative';
+      if (z < L.min) return el;
+      const dz = Math.max(0, z - L.max);
+      if (dz > 4) return el;
+      const f = 1 << dz;
+      const px = c.x >> dz, py = c.y >> dz;
+      const url = terrainTileUrl(layer, z - dz, px, py);
+      if (!url) return el;
+      const img = doc.createElement('img');
+      img.src = url;
+      img.style.position = 'absolute';
+      img.style.width = (256 * f) + 'px'; img.style.height = (256 * f) + 'px';
+      img.style.left = (-(c.x - (px << dz)) * 256) + 'px';
+      img.style.top = (-(c.y - (py << dz)) * 256) + 'px';
+      img.style.imageRendering = dz > 0 ? 'auto' : 'auto';
+      img.onerror = () => { img.remove(); };
+      el.appendChild(img);
+      return el;
+    },
+    releaseTile: () => {},
+    name: layer,
+  };
+}
+const TERRAIN_SLOPE_LEGEND = [['#FFEB3B', '5–10°'], ['#FF9800', '10–15°'], ['#E53935', '15–25°'], ['#7B1FA2', 'over 25°']];
+
 const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machinePositions, openTracks, placingPin, myLocation, savedLines, liveTrackPoints, pickingDestination, onPickDestination, directionsDestination, onRouteCalculated, onMapClick, onLocationTap, onMachineTap, onLineTap, following, onFollowStop }, ref) {
   const onFollowStopRef = useRef(onFollowStop);
   useEffect(() => { onFollowStopRef.current = onFollowStop; }, [onFollowStop]);
@@ -4936,6 +4989,23 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
   const directionsRendererRef = useRef(null);
   const [apiReady, setApiReady] = useState(!!(window.google && window.google.maps && window.google.maps.marker));
   const [loadFailed, setLoadFailed] = useState(false);
+  const [terrainOn, setTerrainOn] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('terrainLayers') || '{}') || {}; } catch (e) { return {}; }
+  });
+  const [terrainOpen, setTerrainOpen] = useState(false);
+  const terrainTypesRef = useRef({});
+  useEffect(() => {
+    try { localStorage.setItem('terrainLayers', JSON.stringify(terrainOn)); } catch (e) {}
+    if (!apiReady || !mapObjRef.current) return;
+    const order = ['hillshade', 'slope', 'contours'];
+    const list = mapObjRef.current.overlayMapTypes;
+    list.clear();
+    order.forEach((k) => {
+      if (!terrainOn[k]) return;
+      if (!terrainTypesRef.current[k]) terrainTypesRef.current[k] = makeTerrainMapType(k);
+      list.push(terrainTypesRef.current[k]);
+    });
+  }, [terrainOn, apiReady]);
 
   // Refs for the callback props, so the map's click listener (attached
   // once) always reads the latest values instead of closing over stale
@@ -5278,7 +5348,36 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
       </div>
     );
   }
-  return <div ref={mapDivRef} style={{ width: '100%', height: '100%' }} />;
+  const anyTerrain = Object.keys(TERRAIN_LAYERS).some((k) => terrainOn[k]);
+  return (
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <div ref={mapDivRef} style={{ width: '100%', height: '100%' }} />
+      <div style={{ position: 'absolute', left: 8, bottom: 28, zIndex: 5 }}>
+        <button onClick={() => setTerrainOpen((o) => !o)}
+          style={{ background: anyTerrain ? COLORS.accent : COLORS.surface, color: anyTerrain ? '#1B1F19' : COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 10, padding: '8px 12px', fontSize: 13, fontWeight: 600 }}>
+          🗻 Terrain
+        </button>
+        {terrainOpen && (
+          <div style={{ marginTop: 6, background: COLORS.surface, color: COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 10, padding: 10, minWidth: 190 }}>
+            {Object.keys(TERRAIN_LAYERS).map((k) => (
+              <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', fontSize: 14 }}>
+                <input type="checkbox" checked={!!terrainOn[k]} onChange={(e) => setTerrainOn((t) => ({ ...t, [k]: e.target.checked }))} />
+                {TERRAIN_LAYERS[k].label}
+              </label>
+            ))}
+            {terrainOn.slope && (
+              <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid ' + COLORS.line, fontSize: 12 }}>
+                {TERRAIN_SLOPE_LEGEND.map(([c, t]) => (
+                  <div key={t} style={{ display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ width: 14, height: 10, background: c, display: 'inline-block', borderRadius: 2 }} />{t}</div>
+                ))}
+              </div>
+            )}
+            <div style={{ marginTop: 6, fontSize: 11, color: COLORS.inkDim }}>Covers La Crete, Slave Lake, Big Lakes and Wabasca.</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 });
 
 // Shown right after tapping a spot on the map during calibration — asks
