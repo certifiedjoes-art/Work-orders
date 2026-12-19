@@ -4650,9 +4650,35 @@ function PinTypePicker({ selected, onChoose, onClose, canEditIcon, onEdit }) {
   );
 }
 
+// "Send this pin/line to an employee" — they get a private copy and a notification.
+function ShareWithEmployee({ names, what, onShare }) {
+  const [open, setOpen] = useState(false);
+  const [to, setTo] = useState('');
+  const [sent, setSent] = useState('');
+  const [busy, setBusy] = useState(false);
+  if (!onShare || !names || names.length === 0) return null;
+  if (sent) return <p className="text-xs mb-3" style={{ color: COLORS.accent }}>✓ Sent to {sent}. It clears off their map after {SHARE_DAYS} days.</p>;
+  if (!open) {
+    return <button onClick={() => setOpen(true)} className="text-xs underline mb-3 block" style={{ color: COLORS.accent }}>📤 Send this {what} to an employee</button>;
+  }
+  return (
+    <div className="rounded-lg p-3 mb-3" style={{ background: COLORS.surfaceRaised }}>
+      <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>Only they will see it on their map. It clears after {SHARE_DAYS} days.</p>
+      <select value={to} onChange={(e) => setTo(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm mb-2" style={{ background: COLORS.bg, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}>
+        <option value="">Pick an employee…</option>
+        {names.map((n) => <option key={n} value={n}>{n}</option>)}
+      </select>
+      <div className="flex gap-2">
+        <Btn onClick={async () => { if (!to || busy) return; setBusy(true); try { await onShare(to); setSent(to); } catch (e) { window.alert("Couldn't send that. Check your signal and try again."); } setBusy(false); }}>{busy ? 'Sending…' : 'Send'}</Btn>
+        <Btn variant="ghost" onClick={() => setOpen(false)}>Cancel</Btn>
+      </div>
+    </div>
+  );
+}
+
 // Shown when tapping an existing pin — view its details, and if allowed,
 // delete it or (for Other pins, admin/foreman only) flip its visibility.
-function MapPinDetail({ pin, canManage, canTogglePublic, onDelete, onSetPublic, onClose }) {
+function MapPinDetail({ pin, canManage, canTogglePublic, shareNames, onShare, onDelete, onSetPublic, onClose }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const def = pinTypeDef(pin.type);
 
@@ -4673,6 +4699,8 @@ function MapPinDetail({ pin, canManage, canTogglePublic, onDelete, onSetPublic, 
             {pin.isPublic ? 'Make private' : 'Make public'}
           </button>
         )}
+
+        <ShareWithEmployee names={shareNames} what="pin" onShare={onShare} />
 
         {canManage && (
           confirmDelete ? (
@@ -4777,7 +4805,7 @@ function MapLineForm({ canChoosePublic, onSubmit, onCancel }) {
 // Shown when tapping an existing line — view its details, and if allowed,
 // delete it or (for Other lines, admin/foreman only) flip its visibility.
 // Mirrors MapPinDetail.
-function MapLineDetail({ line, map, unit, canManage, canTogglePublic, onDelete, onSetPublic, onClose }) {
+function MapLineDetail({ line, map, unit, canManage, canTogglePublic, shareNames, onShare, onDelete, onSetPublic, onClose }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const def = LINE_TYPES[line.type];
   const isLatLngLine = line.points && line.points.length > 0 && typeof line.points[0].lat === 'number';
@@ -4808,6 +4836,8 @@ function MapLineDetail({ line, map, unit, canManage, canTogglePublic, onDelete, 
             {line.isPublic ? 'Make private' : 'Make public'}
           </button>
         )}
+
+        <ShareWithEmployee names={shareNames} what="line" onShare={onShare} />
 
         {canManage && (
           confirmDelete ? (
@@ -6506,6 +6536,27 @@ function showWhatsNew(person, isOffice) {
   const ok = make('button', 'width:100%;padding:12px;border:0;border-radius:10px;background:#7FA37E;color:#1B1F19;font-size:16px;font-weight:700', 'Got it');
   ok.onclick = () => { try { localStorage.setItem(seenKey, WHATS_NEW.id); } catch (e) {} back.remove(); };
   card.appendChild(ok);
+  back.appendChild(card);
+  document.body.appendChild(back);
+}
+// A pin or line someone sent you. It lands on your map as your own private copy and
+// clears itself after SHARE_DAYS. This pops up when you open the app (tapping the notification does that).
+const SHARE_DAYS = 7;
+function showShareArrived(item, what, onShow, onLater) {
+  if (document.getElementById('share-arrived')) return;
+  const make = (tag, css, text) => { const el = document.createElement(tag); el.style.cssText = css; if (text) el.textContent = text; return el; };
+  const back = make('div', 'position:fixed;inset:0;z-index:99998;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:20px');
+  back.id = 'share-arrived';
+  const card = make('div', 'background:#242A22;color:#F0EFE6;border:2px solid #7FA37E;border-radius:14px;padding:20px;width:100%;max-width:420px;font-family:Inter,sans-serif');
+  card.appendChild(make('div', 'font-size:20px;font-weight:700;margin-bottom:8px', (what === 'pin' ? '📍 ' : '〰️ ') + item.sharedBy + ' sent you a ' + what));
+  if (item.note) card.appendChild(make('div', 'margin-bottom:8px;line-height:1.4', item.note));
+  card.appendChild(make('div', 'font-size:13px;color:#A9B5A6;margin-bottom:16px', 'Only you can see it on your map. It clears after ' + SHARE_DAYS + ' days.'));
+  const show = make('button', 'width:100%;padding:12px;border:0;border-radius:10px;background:#7FA37E;color:#1B1F19;font-size:16px;font-weight:700;margin-bottom:8px', 'Show on map');
+  show.onclick = () => { back.remove(); onShow(); };
+  const later = make('button', 'width:100%;padding:10px;border:0;border-radius:10px;background:transparent;color:#A9B5A6;font-size:15px', 'Later');
+  later.onclick = () => { back.remove(); onLater(); };
+  card.appendChild(show);
+  card.appendChild(later);
   back.appendChild(card);
   document.body.appendChild(back);
 }
@@ -21489,7 +21540,9 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const canManagePin = (pin) => pin.addedBy === currentMechanic || isAdmin || isForeman;
   // A pin is visible if it's an always-public type, has been made public,
   // or belongs to the person looking at it.
-  const canSeePin = (pin) => pinTypeDef(pin.type).alwaysPublic || pin.isPublic || pin.addedBy === currentMechanic;
+  // A pin someone sent you is only ever visible to the person it was sent to, and only until it expires.
+  const shareLive = (x) => !x.expiresAt || x.expiresAt > Date.now();
+  const canSeePin = (pin) => (pin.sharedBy ? pin.addedBy === currentMechanic && shareLive(pin) : (pinTypeDef(pin.type).alwaysPublic || pin.isPublic || pin.addedBy === currentMechanic));
 
   const saveOneMapLine = async (line) => {
     const next = [...mapLines, line];
@@ -21530,7 +21583,58 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     await patchOneMapLine(lineId, { isPublic });
   };
   const canManageLine = (line) => line.addedBy === currentMechanic || isAdmin || isForeman;
-  const canSeeLine = (line) => LINE_TYPES[line.type].alwaysPublic || line.isPublic || line.addedBy === currentMechanic;
+  const canSeeLine = (line) => (line.sharedBy ? line.addedBy === currentMechanic && shareLive(line) : (LINE_TYPES[line.type].alwaysPublic || line.isPublic || line.addedBy === currentMechanic));
+
+  // Send a pin or line to one employee: they get their own private copy (it carries who sent it
+  // and when it expires), plus a notification. Opening the app shows it to them (see below).
+  const shareExpiry = () => Date.now() + SHARE_DAYS * 24 * 60 * 60 * 1000;
+  const shareMapPin = async (pin, toName) => {
+    const { id: _oldId, ...rest } = pin;
+    await saveOneMapPin({ ...rest, id: uid(), addedBy: toName, isPublic: false, sharedBy: currentMechanic, sharedAt: new Date().toISOString(), expiresAt: shareExpiry(), shareSeen: false });
+    notifyPeople([toName], `📍 ${currentMechanic} sent you a pin`, 'Open Harder to see it on the map.');
+  };
+  const shareMapLine = async (line, toName) => {
+    const { id: _oldId, ...rest } = line;
+    await saveOneMapLine({ ...rest, id: uid(), addedBy: toName, isPublic: false, sharedBy: currentMechanic, sharedAt: new Date().toISOString(), expiresAt: shareExpiry(), shareSeen: false });
+    notifyPeople([toName], `〰️ ${currentMechanic} sent you a line`, 'Open Harder to see it on the map.');
+  };
+  const shareNames = mechanics.filter((m) => m && m !== currentMechanic);
+
+  // Sent things: clear out expired ones (either side's app can do it), and pop up anything new for me.
+  const cleanedShares = useRef(new Set());
+  useEffect(() => {
+    if (!currentMechanic) return;
+    const now = Date.now();
+    mapPins.forEach((p) => {
+      if (p.sharedBy && p.expiresAt && p.expiresAt < now && (p.addedBy === currentMechanic || p.sharedBy === currentMechanic) && !cleanedShares.current.has(p.id)) {
+        cleanedShares.current.add(p.id);
+        deleteOneMapPin(p.id);
+      }
+    });
+    mapLines.forEach((l) => {
+      if (l.sharedBy && l.expiresAt && l.expiresAt < now && (l.addedBy === currentMechanic || l.sharedBy === currentMechanic) && !cleanedShares.current.has(l.id)) {
+        cleanedShares.current.add(l.id);
+        deleteOneMapLine(l.id);
+      }
+    });
+  }, [mapPins, mapLines, currentMechanic]);
+  useEffect(() => {
+    if (!currentMechanic || window.__viewAs) return;
+    const isNew = (x) => x.sharedBy && x.addedBy === currentMechanic && !x.shareSeen && shareLive(x);
+    const pin = mapPins.find(isNew);
+    const line = pin ? null : mapLines.find(isNew);
+    const item = pin || line;
+    if (!item) return;
+    const what = pin ? 'pin' : 'line';
+    showShareArrived(item, what, () => {
+      if (pin) patchOneMapPin(item.id, { shareSeen: true }); else patchOneMapLine(item.id, { shareSeen: true });
+      setSelectedMapId(item.mapId);
+      setScreen('maps');
+      if (pin) setViewingPinId(item.id); else setViewingLineId(item.id);
+    }, () => {
+      if (pin) patchOneMapPin(item.id, { shareSeen: true }); else patchOneMapLine(item.id, { shareSeen: true });
+    });
+  }, [mapPins, mapLines, currentMechanic]);
 
   const saveOneMachineTrack = async (track) => {
     const next = [...machineTracks, track];
@@ -29082,6 +29186,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               pin={pin}
               canManage={canManagePin(pin)}
               canTogglePublic={isAdmin || isForeman}
+              shareNames={shareNames}
+              onShare={(to) => shareMapPin(pin, to)}
               onDelete={async () => { await deleteMapPin(pin.id); setViewingPinId(null); }}
               onSetPublic={async (isPublic) => { await setMapPinPublic(pin.id, isPublic); }}
               onClose={() => setViewingPinId(null)}
@@ -29099,6 +29205,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
               unit={mapUnit}
               canManage={canManageLine(line)}
               canTogglePublic={isAdmin || isForeman}
+              shareNames={shareNames}
+              onShare={(to) => shareMapLine(line, to)}
               onDelete={async () => { await deleteMapLine(line.id); setViewingLineId(null); }}
               onSetPublic={async (isPublic) => { await setMapLinePublic(line.id, isPublic); }}
               onClose={() => setViewingLineId(null)}
