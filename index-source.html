@@ -4995,7 +4995,7 @@ async function buildTerrainOverlay(map, layers) {
   const gx = Math.ceil(ow / STEP) + 1, gy = Math.ceil(oh / STEP) + 1;
   const lat = new Float64Array(gx * gy), lng = new Float64Array(gx * gy);
   for (let j = 0; j < gy; j++) for (let i = 0; i < gx; i++) {
-    const g = pixelToLatLng(map, Math.min(i * STEP, ow) / sc, Math.min(j * STEP, oh) / sc);
+    const g = pixelToLatLng(map, (i * STEP) / sc, (j * STEP) / sc);
     if (!g) return null;
     lat[j * gx + i] = g.lat; lng[j * gx + i] = g.lng;
   }
