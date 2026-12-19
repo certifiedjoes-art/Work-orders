@@ -4975,7 +4975,7 @@ function makeTerrainMapType(layer) {
 }
 const TERRAIN_SLOPE_LEGEND = [['#FFEB3B', '5–10°'], ['#FF9800', '10–15°'], ['#E53935', '15–25°'], ['#7B1FA2', 'over 25°']];
 
-const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machinePositions, openTracks, placingPin, myLocation, savedLines, liveTrackPoints, pickingDestination, onPickDestination, directionsDestination, onRouteCalculated, onMapClick, onLocationTap, onMachineTap, onLineTap, following, onFollowStop }, ref) {
+const HighwayMap = React.forwardRef(function HighwayMap({ canUseTerrain, knownLocations, machinePositions, openTracks, placingPin, myLocation, savedLines, liveTrackPoints, pickingDestination, onPickDestination, directionsDestination, onRouteCalculated, onMapClick, onLocationTap, onMachineTap, onLineTap, following, onFollowStop }, ref) {
   const onFollowStopRef = useRef(onFollowStop);
   useEffect(() => { onFollowStopRef.current = onFollowStop; }, [onFollowStop]);
   const mapDivRef = useRef(null);
@@ -4989,13 +4989,11 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
   const directionsRendererRef = useRef(null);
   const [apiReady, setApiReady] = useState(!!(window.google && window.google.maps && window.google.maps.marker));
   const [loadFailed, setLoadFailed] = useState(false);
-  const [terrainOn, setTerrainOn] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('terrainLayers') || '{}') || {}; } catch (e) { return {}; }
-  });
+  // Admin only, and always starts switched off, so nothing downloads unless asked for.
+  const [terrainOn, setTerrainOn] = useState({});
   const [terrainOpen, setTerrainOpen] = useState(false);
   const terrainTypesRef = useRef({});
   useEffect(() => {
-    try { localStorage.setItem('terrainLayers', JSON.stringify(terrainOn)); } catch (e) {}
     if (!apiReady || !mapObjRef.current) return;
     const order = ['hillshade', 'slope', 'contours'];
     const list = mapObjRef.current.overlayMapTypes;
@@ -5352,7 +5350,7 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>
       <div ref={mapDivRef} style={{ width: '100%', height: '100%' }} />
-      <div style={{ position: 'absolute', left: 8, bottom: 28, zIndex: 5 }}>
+      {canUseTerrain && <div style={{ position: 'absolute', left: 8, bottom: 28, zIndex: 5 }}>
         <button onClick={() => setTerrainOpen((o) => !o)}
           style={{ background: anyTerrain ? COLORS.accent : COLORS.surface, color: anyTerrain ? '#1B1F19' : COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 10, padding: '8px 12px', fontSize: 13, fontWeight: 600 }}>
           🗻 Terrain
@@ -5375,7 +5373,7 @@ const HighwayMap = React.forwardRef(function HighwayMap({ knownLocations, machin
             <div style={{ marginTop: 6, fontSize: 11, color: COLORS.inkDim }}>Covers La Crete, Slave Lake, Big Lakes and Wabasca.</div>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 });
@@ -29389,6 +29387,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
         <div className="flex-1 min-h-0" style={{ position: 'relative' }}>
           <HighwayMap
             ref={highwayMapRef}
+            canUseTerrain={isAdmin}
             knownLocations={highwayLocations}
             machinePositions={machinePositions}
             openTracks={[]}
