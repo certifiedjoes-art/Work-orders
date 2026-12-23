@@ -5712,13 +5712,38 @@ function FolderIcon({ size = 72 }) {
     </svg>
   );
 }
-// A mill map's name starts with its 4-digit block number: show it big, bold and in its own colour
-// (the same block number always gets the same colour) so it stands out when flicking through maps.
-const BLOCK_COLOURS = ['#FF3B30', '#FF9500', '#34C759', '#00C7BE', '#0A84FF', '#5E5CE6', '#BF5AF2', '#FF2D55', '#8BC800', '#E91E8C'];
+// A mill map's name starts with its 4-digit block number: show it big, bold and in its own colour.
+// 20 bold colours that are easy to tell apart (the most different ones are handed out first). Every block on
+// the list has its own colour, kept on this device; when a block leaves the list its colour is handed back.
+const BLOCK_COLOURS = ['#FF3B30', '#0A84FF', '#FFC400', '#2EB82E', '#FF8A00', '#B040F0', '#00D0E8', '#FF5FA8', '#A0693C', '#B4E600',
+  '#4B4BE0', '#9E1B32', '#5FE0A0', '#E01FD0', '#6C8EAD', '#FFB38A', '#0B7A4B', '#8A8A00', '#9AA0A6', '#00A3A3'];
+let BLOCK_COLOUR_INDEX = (() => { try { return JSON.parse(localStorage.getItem('blockColourIndex') || '{}') || {}; } catch (e) { return {}; } })();
+function blockHeadOf(name) { const m = /^(\d{4})/.exec(name || ''); return m ? m[1] : null; }
+function refreshBlockColours(names) {
+  const heads = [...new Set((names || []).map(blockHeadOf).filter(Boolean))].sort();
+  const next = {};
+  heads.forEach((h) => { if (BLOCK_COLOUR_INDEX[h] != null) next[h] = BLOCK_COLOUR_INDEX[h]; });
+  const used = new Set(Object.values(next));
+  heads.forEach((h) => {
+    if (next[h] != null) return;
+    let i = 0;
+    while (used.has(i)) i++;                       // lowest colour nobody is using
+    if (i >= BLOCK_COLOURS.length) {                // more blocks than colours: reuse the least-used colour
+      const counts = {}; Object.values(next).forEach((v) => { counts[v] = (counts[v] || 0) + 1; });
+      i = BLOCK_COLOURS.map((_, k) => k).sort((x, y) => (counts[x] || 0) - (counts[y] || 0))[0];
+    }
+    next[h] = i; used.add(i);
+  });
+  if (JSON.stringify(next) !== JSON.stringify(BLOCK_COLOUR_INDEX)) {
+    BLOCK_COLOUR_INDEX = next;
+    try { localStorage.setItem('blockColourIndex', JSON.stringify(next)); } catch (e) { /* colours still work this visit */ }
+  }
+}
 function MapTitle({ name, plain }) {
   const m = /^(\d{4})(.*)$/s.exec(name || '');
   if (!m) return <>{name}</>;
-  const colour = BLOCK_COLOURS[((parseInt(m[1], 10) * 37) % 101) % BLOCK_COLOURS.length];
+  const idx = BLOCK_COLOUR_INDEX[m[1]];
+  const colour = BLOCK_COLOURS[(idx == null ? parseInt(m[1], 10) % BLOCK_COLOURS.length : idx) % BLOCK_COLOURS.length];
   return <><span style={{ fontSize: '1.3em', fontWeight: 800, color: plain ? 'inherit' : colour, marginRight: 2 }}>{m[1]}</span>{m[2]}</>;
 }
 
@@ -28654,6 +28679,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // ---------- MAPS ----------
   if (screen === 'maps') {
     const publicMaps = [...maps, ...localMaps].filter((m) => m.isPublic);
+    refreshBlockColours(publicMaps.map((m) => m.name));   // every block on the list keeps its own colour
     // Map picker folders: only folders that hold at least one public map.
     const pickerFolders = mapFolders.filter((f) => publicMaps.some((m) => m.folderId === f.id)).sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { numeric: true }));
     const pickerFolderIdSet = new Set(pickerFolders.map((f) => f.id));
