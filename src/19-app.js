@@ -3418,12 +3418,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     window.speechSynthesis.speak(utter);
   };
   // Prefers a pre-recorded narration clip (natural-sounding, generated
-  // ahead of time — see the "Narrator voice" section) at ./{slideId}.mp3,
-  // falling back to the phone's built-in voice for any slide that doesn't
-  // have a recorded clip yet, so nothing ever goes silent just because
-  // audio hasn't been generated for it. Once played once online, the
-  // service worker caches the file automatically for offline playback
-  // after that.
+  // ahead of time — see the "Narrator voice" section) under media/ — see
+  // mediaUrlFor in 03-safety-content.js — falling back to the phone's
+  // built-in voice for any slide that doesn't have a recorded clip yet, so
+  // nothing ever goes silent just because audio hasn't been generated for
+  // it. Once played once online, the service worker caches the file
+  // automatically for offline playback after that.
   // onDone fires when the clip finishes — used to chain straight into the
   // next slide's narration (see the video render block), which browsers
   // treat as a continuation of already-permitted playback rather than a
@@ -3433,12 +3433,12 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     killTrainingAudio();
     if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel();
     if (!audioId) { speakWithBrowserVoice(text, onDone); return; }
-    const audio = new Audio(`./${audioId}.mp3`);
+    const audio = new Audio(mediaUrlFor(audioId));
     trainingAudioRef.current = audio;
     const isCurrent = () => trainingAudioRef.current === audio;
     audio.onplay = () => { if (!isCurrent()) return; setVideoSpeaking(true); setVideoPaused(false); setAudioDebugMsg(''); };
     audio.onended = () => { if (!isCurrent()) return; setVideoSpeaking(false); setVideoPaused(false); if (onDone) onDone(); };
-    audio.onerror = () => { if (!isCurrent()) return; setAudioDebugMsg(`Recording didn't load (./${audioId}.mp3) — falling back to browser voice.`); speakWithBrowserVoice(text, onDone); };
+    audio.onerror = () => { if (!isCurrent()) return; setAudioDebugMsg(`Recording didn't load (${mediaUrlFor(audioId)}) — falling back to browser voice.`); speakWithBrowserVoice(text, onDone); };
     audio.play().catch((err) => {
       // A newer clip replaced this one (or it was stopped) — do nothing, or two voices overlap.
       if (!isCurrent()) return;

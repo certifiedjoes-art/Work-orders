@@ -505,6 +505,18 @@ ALL_JOB_HAZARD_ROLE_KEYS.forEach((jobKey) => {
   };
 });
 
+// Where each course's pre-recorded narration lives on the site. Clips are
+// mp3s under media/ grouped per course; the id always carries its own
+// course prefix (buildCourseSlides makes ids like "orientationBase-4-2",
+// "orientationMechanic-2-0", "tdg-3-2", "whmis-quiz-5"), so the folder
+// follows from the prefix. Anything not yet grouped lands in media/ itself,
+// never back in the repo root.
+const mediaUrlFor = (id) =>
+  String(id).startsWith('orientation') ? `./media/orientation/${id}.mp3` :
+  String(id).startsWith('tdg') ? `./media/tdg/${id}.mp3` :
+  String(id).startsWith('whmis') ? `./media/whmis/${id}.mp3` :
+  `./media/${id}.mp3`;
+
 // WHMIS and TDG training course content + quizzes, shown on the Safety
 // page under Training. Quiz results are saved per worker to Firebase
 // (trainingRecords/{mechanic}/{courseKey}) so admins can see who's passed.
