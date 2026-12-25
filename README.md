@@ -6,7 +6,7 @@ Live site: https://certifiedjoes-art.github.io/Work-orders/
 
 ## Files that matter
 
-- `src/` — the app: numbered files that build.js concatenates top to bottom. This is where you edit.
+- `src/` — the app: numbered files that build.js concatenates top to bottom. This is where you edit. `19-app.js` is App (state, subscriptions, handlers, login) — it hands each screen to a component in a `19s-*.js` file via a `ctx` prop. To pull another screen out of App, see `tools/README.md`.
 - `index-source.html` — the HTML shell (service-worker boot, styles, error overlay). The app block inside it is filled in by the build; don't put code there.
 - `index.html` — the compiled copy the site actually runs. Never edit by hand; generate it with the build.
 - `sw.js` — service worker. Raise the number in `CACHE_NAME` on every release so phones fetch the new copy.
