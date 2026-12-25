@@ -43,6 +43,7 @@ const SRC_FILES = [
   '17-incident-forms.js',
   '18-printables-admin.js',
   '19-app.js',
+  '19s-admin.js',
   '19s-safety.js',
   '19s-maps.js',
   '19s-highwayMap.js',
