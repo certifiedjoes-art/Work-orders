@@ -7419,8 +7419,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   }
 
   // ---------- MY TIMESHEETS (everyone: see + fix your own timecards) ----------
-  if (screen === 'prodChart' && isAdmin) {
-    return <ProductionChartScreen shifts={productionShifts} unitTypes={unitTypes} onBack={() => setScreen(landingScreenFor(currentMechanic))} isOnline={isOnline} pendingCount={pendingWriteCount} />;
+    if (screen === 'prodChart' && isAdmin) {
+    return <ProdChartScreen ctx={{ productionShifts, unitTypes, setScreen, landingScreenFor, currentMechanic, isOnline, pendingWriteCount }} />;
   }
 
     if (screen === 'bankedHours') {
