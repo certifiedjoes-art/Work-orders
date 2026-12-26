@@ -1,0 +1,7545 @@
+function App({ personalTrackingOn, setPersonalTrackingOn }) {
+  // If we already have cached data from a previous session, skip the loading
+  // screen entirely — show it immediately, then let Firebase update it live
+  // once (if) a connection is available. Only show "loading" on a true first
+  // run with nothing cached yet.
+  const [loading, setLoading] = useState(() => cacheGet('orders', null) === null);
+  const [loadingTooLong, setLoadingTooLong] = useState(false);
+  // The loading screen (buncher animation) stays up for at least 5 seconds, but
+  // only when it hasn't been shown in the last LOADING_SCREEN_RESET_HOURS. Opened
+  // again within that window, the app goes straight in. (If the app genuinely has
+  // nothing saved yet to show, the loading screen still appears until data arrives.)
+  const LOADING_SCREEN_RESET_HOURS = 12;
+  const [minLoadDone, setMinLoadDone] = useState(() => {
+    try {
+      const last = parseInt(localStorage.getItem('loadingScreenShownAt') || '0', 10);
+      return !!last && (Date.now() - last) < LOADING_SCREEN_RESET_HOURS * 3600 * 1000;
+    } catch (e) { return false; }
+  });
+  useEffect(() => {
+    if (minLoadDone) return undefined;
+    try { localStorage.setItem('loadingScreenShownAt', String(Date.now())); } catch (e) { /* ignore */ }
+    const t = setTimeout(() => setMinLoadDone(true), 5000);
+    return () => clearTimeout(t);
+  }, []);
+  const [mechanics, setMechanics] = useState(() => cacheGet('mechanics', []));
+  const [units, setUnits] = useState(() => cacheGet('units', []));
+  const [unitTypes, setUnitTypes] = useState(() => cacheGet('unitTypes', {})); // { [unitName]: 'buncher'|'processor'|...|'truck'|'other' } — tags a real work-order unit for production/mechanic tracking
+  const [machineIconOverrides, setMachineIconOverrides] = useState(() => cacheGet('machineIconOverrides', {})); // { [type]: imageUrl } — admin-uploaded custom icon, takes priority over MACHINE_ICON_IMAGES/SVGS/emoji
+  const [unitIconOverrides, setUnitIconOverrides] = useState(() => cacheGet('unitIconOverrides', {})); // { [unitSlug]: imageUrl } — more specific than machineIconOverrides, takes top priority
+  const [uploadingUnitIconSlug, setUploadingUnitIconSlug] = useState(null);
+  const [iconUploadPct, setIconUploadPct] = useState(0);
+  const [uploadingMachineIconType, setUploadingMachineIconType] = useState(null);
+  const [orders, setOrders] = useState(() => cacheGet('orders', []));
+  const [ordersLive, setOrdersLive] = useState(false);
+  const [historyAll, setHistoryAll] = useState(false); // "Load older" (admin / safety)
+  const [currentMechanic, setCurrentMechanic] = useState(null);
+  const [campShowEveryone, setCampShowEveryone] = useState(false);
+  const [screen, setScreen] = useState('login');
+  // If this phone is about to sign itself back in (still inside the stay-signed-in
+  // window), keep our loading screen up until it lands on its real screen — otherwise
+  // the login screen (and its banners) flashes for a second first.
+  const [autoSignInPending, setAutoSignInPending] = useState(() => {
+    try {
+      if (isCampIpad()) return false;
+      const name = localStorage.getItem('sessionMechanic');
+      const last = parseInt(localStorage.getItem('sessionLastActive'), 10) || 0;
+      const h = parseFloat(localStorage.getItem('sessionHours'));
+      return !!name && (Date.now() - last) < (isNaN(h) ? 12 : h) * 3600 * 1000;
+    } catch (e) { return false; }
+  });
+  useEffect(() => {
+    if (!autoSignInPending) return undefined;
+    const t = setTimeout(() => setAutoSignInPending(false), 8000); // never get stuck
+    return () => clearTimeout(t);
+  }, [autoSignInPending]);
+  useEffect(() => { if (screen !== 'login' && autoSignInPending) setAutoSignInPending(false); }, [screen, autoSignInPending]);
+  useEffect(() => { window.__appScreen = screen; }, [screen]); // read by the auto-update check in <head>
+  const [lang, setLang] = useState(() => localStorage.getItem('appLang') || 'en');
+  const setLangPersist = (l) => {
+    localStorage.setItem('appLang', l);
+    setLang(l);
+  };
+  const [customPdtStrings, setCustomPdtStrings] = useState({});
+  const [mechanicEmails, setMechanicEmails] = useState({});
+  const [pushTokens, setPushTokens] = useState({});
+  const [mechanicSchedules, setMechanicSchedules] = useState({});
+  const [pushMessages, setPushMessages] = useState({});
+  const [editingScheduleFor, setEditingScheduleFor] = useState(null);
+  const [editingTrainingFor, setEditingTrainingFor] = useState(null);
+  const [inviteNameDraft, setInviteNameDraft] = useState('');
+  const [inviteEmailDraft, setInviteEmailDraft] = useState('');
+  const [generatedInviteLink, setGeneratedInviteLink] = useState(null);
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [showEmailPrompt, setShowEmailPrompt] = useState(false);
+  const [showPushPrompt, setShowPushPrompt] = useState(false);
+  const [loginTokenState, setLoginTokenState] = useState(null); // { token, mechanic } | 'invalid' | null while checking
+  // Read once at mount — a signing link is a dead-end, single-purpose page,
+  // so there's no need to re-check this on every render the way the other
+  // token flows below do (those need to distinguish "still checking" from
+  // "checked and invalid"; this one hands the whole thing off to
+  // PublicSignScreen, which does its own validation against the Cloud
+  // Function).
+  const [signTokenValue] = useState(() => new URLSearchParams(window.location.search).get('signToken'));
+  const [inviteTokenState, setInviteTokenState] = useState(null); // { token, name } | 'invalid' | 'used' | null while checking
+  const [inviteConsumed, setInviteConsumed] = useState(false);
+  const [customPdtJokes, setCustomPdtJokes] = useState([]);
+  const t = (key) => {
+    // Admins get a bare arrow everywhere, since "back" always means "back
+    // to Admin" for them now (see landingScreenFor) — full "Back to board"
+    // wording only makes sense for the crew, who land on their actual
+    // work screen (shift/dashboard) instead.
+    if (key === 'backToBoard' && isAdmin) return '←';
+    if (lang === 'pdt' && customPdtStrings[key]) return customPdtStrings[key];
+    return (translations[lang] && translations[lang][key]) || translations.en[key] || key;
+  };
+  const [activeUnit, setActiveUnit] = useState(null);
+  const [activeOrderId, setActiveOrderId] = useState(null);
+  const [newMechanicName, setNewMechanicName] = useState('');
+  const [newUnitName, setNewUnitName] = useState('');
+  const [newUnitTypeDraft, setNewUnitTypeDraft] = useState('');
+  const [editingUnitName, setEditingUnitName] = useState(null);
+  const [editingPlateForUnit, setEditingPlateForUnit] = useState(null);
+  const [plateDraftText, setPlateDraftText] = useState('');
+  const [newUnitPlate, setNewUnitPlate] = useState('');
+  const [editingDriversForUnit, setEditingDriversForUnit] = useState(null);
+  const [renamedUnitText, setRenamedUnitText] = useState('');
+  const [showAddUnit, setShowAddUnit] = useState(false);
+  const [showAddOrder, setShowAddOrder] = useState(false);
+  const [scanningReceipt, setScanningReceipt] = useState(false);
+  const [scanReviewData, setScanReviewData] = useState(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [templates, setTemplates] = useState(() => cacheGet('templates', []));
+  const [showNewTemplate, setShowNewTemplate] = useState(false);
+  const [confirmDeleteTemplate, setConfirmDeleteTemplate] = useState(null);
+  const [attachTemplateId, setAttachTemplateId] = useState('');
+  const [isOnline, setIsOnline] = useState(true);
+  const [pendingWriteCount, setPendingWriteCount] = useState(() => loadPendingWrites().length);
+  const [pins, setPins] = useState({});
+  const [authMigrated, setAuthMigrated] = useState(() => cacheGet('authMigrated', {}));
+  const [firebaseUser, setFirebaseUser] = useState(undefined); // undefined = still checking, null = signed out
+
+  // ---- Unified Shift screen data (ported from the standalone Timesheets app) ----
+  const [roles, setRoles] = useState(() => cacheGet('roles', {})); // { [slug]: 'employee'|'foreman'|'admin' }
+  const [unitAssignments, setUnitAssignments] = useState(() => cacheGet('unitAssignments', {})); // { [slug]: unitName } — a service truck or a production machine. Which one it is determines mechanic vs. production automatically.
+  const [fixOutEntryVal, setFixOutEntryVal] = useState(''); // My Timesheets: datetime-local for closing a forgotten timecard
+  const [fixOutShiftVal, setFixOutShiftVal] = useState(''); // My Timesheets: same, for a forgotten production shift
+  const [cookDate, setCookDate] = useState(() => localDateStr());
+  const [cookNotes, setCookNotes] = useState(null); // null = show what's already saved for that day
+  const [cookMsg, setCookMsg] = useState('');
+  const [cookFixOut, setCookFixOut] = useState(''); // datetime-local value for fixing a forgotten cook clock-out
+  const [altUnitAssignments, setAltUnitAssignments] = useState(() => cacheGet('altUnitAssignments', {})); // { [slug]: (unitName | '__mechanic__')[] } — any additional jobs someone regularly switches into, beyond their primary. Missing/empty = no alternates, behaves exactly as before.
+  // Training required before someone gets into the app — set per employee
+  // at invite time (see the invite form's checklist). { [slug]: courseKey[] }.
+  // Empty/missing = nothing required, same as every existing employee today.
+  const [requiredTraining, setRequiredTrainingState] = useState(() => cacheGet('requiredTraining', {}));
+  // Training assigned to an existing employee by admin/safety (see
+  // toggleAssignedTraining) — same shape as requiredTraining but never
+  // blocks access; just follows them as a reminder until each item is
+  // done (see the Safety page banner).
+  const [assignedTraining, setAssignedTraining] = useState(() => cacheGet('assignedTraining', {}));
+  // Emergency response phone numbers — an ordered list of header rows
+  // ("Ambulance", "RCMP", "Mill") interspersed with contact rows (name +
+  // phone), edited by admin/safety and visible to everyone. One flat
+  // ordered array rather than grouped-by-header data so headers and
+  // contacts can be freely reordered/interspersed with the same drag
+  // list (see LongPressReorderList).
+  const [emergencyContacts, setEmergencyContacts] = useState(() => cacheGet('emergencyContacts', []));
+  // Which drivers are assigned to which vehicle/unit — purely a lookup
+  // for "who normally drives this," shown when tapping a vehicle on the
+  // map (see MachineMarkerDetail). Deliberately separate from
+  // unitAssignments (which drives job type / timesheets) and from
+  // openTracks/activeTrack (who's actually clocked in right now) — this
+  // is just a static label, no connection to time or production.
+  // { [slugForUnit(unit)]: driverName[] }.
+  const [vehicleDriverAssignments, setVehicleDriverAssignments] = useState(() => cacheGet('vehicleDriverAssignments', {}));
+  // Populated by the Samsara-polling Cloud Function, keyed by slugForUnit:
+  // { [slug]: { hours, voltage, updatedAt } }. Voltage/hours show up here
+  // automatically once that function is deployed — nothing else to wire
+  // up client-side when it lands.
+  const [samsaraDiagnostics, setSamsaraDiagnostics] = useState(() => cacheGet('samsaraDiagnostics', {}));
+  // Units where the low-voltage banner/warning is muted, keyed by
+  // slugForUnit: { [slug]: true }. For units with a physical battery
+  // master switch — voltage reads low/zero whenever it's just switched
+  // off (parked), not an actual charging problem, so the mechanic can
+  // turn monitoring off for that specific unit from Unit Numbers. Engine
+  // hours / oil-change tracking for that unit is unaffected — this only
+  // silences the voltage side.
+  const [voltageMonitoringDisabled, setVoltageMonitoringDisabled] = useState(() => cacheGet('voltageMonitoringDisabled', {}));
+  // Hours-at-last-oil-change per unit, keyed by slugForUnit: { [slug]: hours }.
+  // Set manually from Unit Numbers, and auto-reset to the unit's current
+  // Samsara hours whenever an order tagged oilChangeDue gets closed.
+  const [oilChangeBaselines, setOilChangeBaselines] = useState(() => cacheGet('oilChangeBaselines', {}));
+  const [oilChangeDates, setOilChangeDates] = useState(() => cacheGet('oilChangeDates', {}));
+  const [oilReminders, setOilReminders] = useState(() => cacheGet('oilChangeReminders', {}));
+  const [oilManualHours, setOilManualHours] = useState(() => cacheGet('oilChangeManualHours', {}));
+  const [driverHomeTerminals, setDriverHomeTerminals] = useState(() => cacheGet('driverHomeTerminals', {}));
+  const [unitPlates, setUnitPlates] = useState(() => cacheGet('unitPlates', {}));
+  const [editingOilBaselineForUnit, setEditingOilBaselineForUnit] = useState(null);
+  const [diagExpanded, setDiagExpanded] = useState(null);
+  const [diagSearch, setDiagSearch] = useState('');
+  const [viewAsExample, setViewAsExample] = useState(null); // { unit, role } while previewing a blank example job
+  const [diagExampleChoice, setDiagExampleChoice] = useState('');
+  const [stuckTracks, setStuckTracks] = useState(null);
+  const [stuckStatus, setStuckStatus] = useState('');
+  // Completion record for watch-only (noQuiz) job-hazard courses, which
+  // don't produce a trainingRecords quiz entry — { [slug]: { [courseKey]: timestamp } }.
+  const [receipts, setReceipts] = useState(() => cacheGet('receipts', [])); // [{ id, employee, date, amount, note, photoUrl, createdAt, reimbursed }]
+  const [savingReceipt, setSavingReceipt] = useState(false);
+  const [woodlandsUrlSetting, setWoodlandsUrlSetting] = useState(() => cacheGet('woodlandsUrl', '')); // admin-editable link to the Woodlands Training course; falls back to the built-in default
+  const [editingWoodlandsUrl, setEditingWoodlandsUrl] = useState(false);
+  const [woodlandsUrlDraft, setWoodlandsUrlDraft] = useState('');
+  const [videoWatched, setVideoWatched] = useState(() => cacheGet('videoWatched', {}));
+  const [blocks, setBlocks] = useState([]);
+  // Start from what this phone saved last (plus any clock-in/out not yet sent to the
+  // server) so an open shift is recognised even with no signal at app start.
+  const [productionShifts, setProductionShifts] = useState(() => applyPendingWrites('productionShifts', cacheGet('productionShifts', [])));
+  const [driverLogsLive, setDriverLogsLive] = useState(false); // true once the live Firebase copy of the logs has arrived
+  const [driverLogs, setDriverLogs] = useState(() => cacheGet('driverLogs', [])); // hours-of-service log book — winch truck driver only, separate from paid clock-in
+  const [driverLogApprovals, setDriverLogApprovals] = useState(() => cacheGet('driverLogApprovals', {}));
+  const [itemApprovals, setItemApprovals] = useState(() => cacheGet('itemApprovals', {}));
+  const [approvalSelectedId, setApprovalSelectedId] = useState(null);
+  const [showApprovedItems, setShowApprovedItems] = useState(false);
+  const [approvalsFrom, setApprovalsFrom] = useState('team');
+  const [preTripInspections, setPreTripInspections] = useState(() => cacheGet('preTripInspections', []));
+  const [maps, setMaps] = useState(() => cacheGet('maps', [])); // [{id, name, isPublic, isDefault, addedBy}] — real file content comes in a later stage
+  // Maps loaded straight from a file on this device (AirDrop/email → Files),
+  // never touch Firebase, and only ever exist on this one iPad — see
+  // addLocalMapFromFile. Kept separate from `maps` so admin actions that
+  // write to Firebase (delete, publish, set default) can't accidentally
+  // target one of these.
+  const [localMaps, setLocalMaps] = useState(() => cacheGet('localMaps', []));
+  const [addingLocalMap, setAddingLocalMap] = useState(false);
+  const [safetyDocs, setSafetyDocs] = useState(() => cacheGet('safetyDocs', [])); // [{id, title, category, url, fileName, addedBy, addedAt}]
+  const [uploadingSafetyDoc, setUploadingSafetyDoc] = useState(false);
+  const [driverDocuments, setDriverDocuments] = useState(() => cacheGet('driverDocuments', []));
+  const [uploadingDriverDoc, setUploadingDriverDoc] = useState(false);
+  const [expandedSafetyCategory, setExpandedSafetyCategory] = useState(null);
+  const [documentsFolderExpanded, setDocumentsFolderExpanded] = useState(false);
+  const [safetyCategoryOrder, setSafetyCategoryOrder] = useState(() => cacheGet('safetyCategoryOrder', []));
+  const [safetyAccordionOrder, setSafetyAccordionOrder] = useState(() => cacheGet('safetyAccordionOrder', []));
+  const [jobHazardsExpanded, setJobHazardsExpanded] = useState(false);
+  const [selectedJobHazard, setSelectedJobHazard] = useState(null); // JOB_HAZARDS key, or null (showing the job picker)
+  const [emergencyContactsExpanded, setEmergencyContactsExpanded] = useState(false);
+  const [emergencyContactsEditMode, setEmergencyContactsEditMode] = useState(false);
+  const [trainingExpanded, setTrainingExpanded] = useState(false);
+  const [selectedCourse, setSelectedCourse] = useState(null); // TRAINING_COURSES key, or null
+  const [courseStage, setCourseStage] = useState('modules'); // 'modules' | 'video' | 'quiz' | 'result'
+  const [videoSlideIndex, setVideoSlideIndex] = useState(0);
+  const [videoSpeaking, setVideoSpeaking] = useState(false);
+  const [audioDebugMsg, setAudioDebugMsg] = useState(''); // temporary diagnostic — shows exactly why narration failed, if it does
+  const [videoPaused, setVideoPaused] = useState(false); // true only when deliberately paused mid-clip — distinct from "finished" or "not yet started"
+  // Locks the page behind it from scrolling while the full-screen training
+  // video is open — belt-and-suspenders alongside the video's own opaque
+  // background, so there's no way to see the app peeking through at the
+  // edges on any device.
+  useEffect(() => {
+    if (courseStage !== 'video') return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = prev; };
+  }, [courseStage]);
+  const [videoCaptionsOn, setVideoCaptionsOn] = useState(true);
+  const [ttsVoices, setTtsVoices] = useState([]);
+  const [ttsVoiceURI, setTtsVoiceURI] = useState(() => {
+    try { return localStorage.getItem('trainingVoiceURI') || ''; } catch (e) { return ''; }
+  });
+  // Holds whichever pre-recorded narration clip is currently playing, so
+  // the Pause button (and switching slides) can stop it. Kept as a plain
+  // ref rather than state since audio playback control doesn't need
+  // re-renders — only the derived "is something playing" flag does.
+  const trainingAudioRef = useRef(null);
+  // Tracks which slide index we've already auto-started narration for, so
+  // the slideshow-style auto-advance (see courseStage 'video' below) only
+  // triggers once per slide instead of re-firing on every unrelated
+  // re-render (e.g. a Firebase listener updating some other piece of
+  // state). Reset to -1 whenever a video is (re)started.
+  const autoplayedSlideRef = useRef(-1);
+  const [quizAnswers, setQuizAnswers] = useState({}); // { questionIndex: optionIndex }
+  // Per-attempt shuffled copies — regenerated every time a quiz/video
+  // starts (see startQuizSession below) so the same questions don't
+  // always appear in the same order with the correct answer sitting in
+  // the same spot every time, which just teaches "it's the third option"
+  // instead of the actual material.
+  const [sessionQuiz, setSessionQuiz] = useState(null); // course.quiz, same length/index positions, options shuffled + correct re-mapped per question
+  const [sessionQuizOrder, setSessionQuizOrder] = useState(null); // shuffled array of indices into sessionQuiz — display order only, for the flat (non-video) quiz screen
+  const [sessionCheckpointQuestions, setSessionCheckpointQuestions] = useState(null); // { moduleIndex: [question, question, ...] } — this attempt's randomly-drawn checkpoint questions, video-mode courses only
+  const [quizResult, setQuizResult] = useState(null); // { scorePercent, passed, recordId }
+  const [certSignatureDraft, setCertSignatureDraft] = useState(null); // data URL from SignaturePad, for either employee or employer signing
+  const [inspectionsExpanded, setInspectionsExpanded] = useState(false);
+  const [incidentReportingExpanded, setIncidentReportingExpanded] = useState(false);
+  const [showAddSafetyDoc, setShowAddSafetyDoc] = useState(null); // category name, or null
+  const [showScanSafetyDoc, setShowScanSafetyDoc] = useState(null); // category name, or null
+  const [safetyDocActionBusy, setSafetyDocActionBusy] = useState(null); // doc id currently printing/sending, or null
+  const [openingSafetyDocId, setOpeningSafetyDocId] = useState(null);
+  const warmedSafetyDocIds = useRef(new Set());
+  const [safetyInspections, setSafetyInspections] = useState(() => cacheGet('safetyInspections', []));
+  const [trainingRecords, setTrainingRecords] = useState(() => cacheGet('trainingRecords', []));
+  const [trainingMatrix, setTrainingMatrix] = useState(() => cacheGet('trainingMatrix', []));
+  const [trainingMatrixExpanded, setTrainingMatrixExpanded] = useState(false);
+  const [matrixDrag, setMatrixDrag] = useState(null); // {id, name, x, y, overCat} while a name is being dragged
+  const matrixDragRef = useRef(null);
+  const matrixSuppressClickRef = useRef(false);
+  const [editingTrainingPersonId, setEditingTrainingPersonId] = useState(null); // null = list view; 'new' = add form; else a person's id
+  const [submittingTrainingPerson, setSubmittingTrainingPerson] = useState(false);
+  const [importingTrainingMatrix, setImportingTrainingMatrix] = useState(false);
+  const [incidentReports, setIncidentReports] = useState(() => cacheGet('incidentReports', []));
+  const [nearMissRequests, setNearMissRequests] = useState(() => cacheGet('nearMissRequests', []));
+  const [showRequestNearMiss, setShowRequestNearMiss] = useState(false);
+  const [requestNearMissTarget, setRequestNearMissTarget] = useState('');
+  const [sendingNearMissRequest, setSendingNearMissRequest] = useState(false);
+  const [fillingNearMissRequestId, setFillingNearMissRequestId] = useState(undefined); // undefined = not open; null = open but no specific request tied to it; else the request's id
+  const [submittingNearMiss, setSubmittingNearMiss] = useState(false);
+  const [newIncidentReportOpen, setNewIncidentReportOpen] = useState(false);
+  const [reportingQuickIncident, setReportingQuickIncident] = useState(false); // employee-facing "Report an Incident" quick form
+  const [submittingQuickIncident, setSubmittingQuickIncident] = useState(false);
+  const [viewingIncidentReportId, setViewingIncidentReportId] = useState(null);
+  const [submittingIncidentReport, setSubmittingIncidentReport] = useState(false);
+  const [incidentReportActionBusy, setIncidentReportActionBusy] = useState(null);
+  const [safetyInspectionType, setSafetyInspectionType] = useState(null); // one of SAFETY_INSPECTION_TYPES.key, or null (showing the menu)
+  const [checklistItemsExpanded, setChecklistItemsExpanded] = useState(false); // toggles the inline reorderable checklist panel on Vehicle/Equipment/Yard inspections
+  const [workerOrientations, setWorkerOrientations] = useState(() => cacheGet('workerOrientations', []));
+  const [workerOrientationType, setWorkerOrientationType] = useState(null); // 'employeeOrientation' | 'operatorTraining' | null
+  const [newWorkerOrientationOpen, setNewWorkerOrientationOpen] = useState(false);
+  const [viewingWorkerOrientationId, setViewingWorkerOrientationId] = useState(null);
+  const [submittingWorkerOrientation, setSubmittingWorkerOrientation] = useState(false);
+  const [workerOrientationExpanded, setWorkerOrientationExpanded] = useState(false);
+  const [inspectionChecklistOrder, setInspectionChecklistOrder] = useState(() => cacheGet('inspectionChecklistOrder', {}));
+  const [safetyInspectionSite, setSafetyInspectionSite] = useState(null); // which site's list is expanded, for types that are bySite
+  const [newYardInspectionOpen, setNewYardInspectionOpen] = useState(false);
+  const [newVehicleInspectionOpen, setNewVehicleInspectionOpen] = useState(false);
+  const [newEquipmentInspectionOpen, setNewEquipmentInspectionOpen] = useState(false);
+  const [viewingSafetyInspectionId, setViewingSafetyInspectionId] = useState(null);
+  const oilAutoInFlight = useRef({});
+  const [submittingSafetyInspection, setSubmittingSafetyInspection] = useState(false);
+  const [fuelTankExtraUnits, setFuelTankExtraUnits] = useState(() => cacheGet('fuelTankExtraUnits', []));
+  const [fuelTankRemindersPaused, setFuelTankRemindersPaused] = useState(() => cacheGet('fuelTankRemindersPaused', false));
+  const [addingFuelTankUnit, setAddingFuelTankUnit] = useState(false);
+  const [newFuelTankUnitName, setNewFuelTankUnitName] = useState('');
+  const [fuelTankMonth, setFuelTankMonth] = useState(() => new Date().toISOString().slice(0, 7)); // 'YYYY-MM'
+  const [editingFuelTankUnit, setEditingFuelTankUnit] = useState(null);
+  const [fuelTankSubcontractors, setFuelTankSubcontractors] = useState(() => cacheGet('fuelTankSubcontractors', [])); // [{ name, units: [] }]
+  const [fuelTankSubsOpen, setFuelTankSubsOpen] = useState(false);
+  const [addingSubcontractor, setAddingSubcontractor] = useState(false);
+  const [newSubcontractorName, setNewSubcontractorName] = useState('');
+  const [addingSubUnitFor, setAddingSubUnitFor] = useState(null); // company name currently getting a new unit
+  const [newSubUnitName, setNewSubUnitName] = useState('');
+  // The Fuel Tank Ledger's row order: only actual vehicles (trucks and
+  // pickups — the ones that carry a slip tank), grouped by their letter
+  // prefix (all V's together, all S's together, etc.) and sorted
+  // numerically within each group, so V4 comes before V12 rather than
+  // string-sorting them the wrong way. A ledger-only extra unit slots into
+  // its matching prefix group the same as any other unit.
+  const fuelTankUnitSortKey = (u) => {
+    const m = u.match(/^([A-Za-z]+)-?(\d+)?/);
+    const prefix = m ? m[1].toUpperCase() : u.toUpperCase();
+    const num = m && m[2] ? parseInt(m[2], 10) : 0;
+    return { prefix, num };
+  };
+  // Units taken off the ledger are stored as "!hide:<unit>" entries in the
+  // same fuelTankExtraUnits list (no new Firebase path needed).
+  const fuelTankHiddenUnits = fuelTankExtraUnits.filter((u) => typeof u === 'string' && u.startsWith('!hide:')).map((u) => u.slice(6));
+  const fuelTankRealExtraUnits = fuelTankExtraUnits.filter((u) => !(typeof u === 'string' && u.startsWith('!')));
+  const campUnits = readMetaList(fuelTankExtraUnits, META_CAMP_UNITS) || [];
+  const campTanks = readMetaList(fuelTankExtraUnits, META_CAMP_TANKS) || CAMP_TANK_SEED;
+  const campTankKeys = campTanks.map((t) => campTankKey(t.name));
+  const matrixHeaders = readMetaList(fuelTankExtraUnits, META_MATRIX_HEADERS) || TRAINING_MATRIX_CATEGORIES;
+  MATRIX_HEADERS_LIVE = matrixHeaders;
+  const [unitTabs, setUnitTabs] = useState({ vehicle: 'vehicle', equipment: 'equipment', fuelTank: 'vehicle' });
+  const setUnitTab = (type, tab) => setUnitTabs((prev) => ({ ...prev, [type]: tab }));
+  const saveMetaEntry = async (prefix, value) => {
+    const next = writeMetaList(fuelTankExtraUnits, prefix, value);
+    setFuelTankExtraUnits(next);
+    cacheSet('fuelTankExtraUnits', next);
+    await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
+  const fuelTankLedgerUnits = [
+    ...units.filter((u) => { const t = unitTypes[slugForUnit(u)]; return t === 'truck' || t === 'pickup'; }),
+    ...fuelTankRealExtraUnits,
+  ].filter((u) => !fuelTankHiddenUnits.includes(u)).sort((a, b) => {
+    const ka = fuelTankUnitSortKey(a);
+    const kb = fuelTankUnitSortKey(b);
+    return ka.prefix.localeCompare(kb.prefix) || ka.num - kb.num || a.localeCompare(b);
+  });
+  // Flags any unit whose last fuel tank inspection is 25+ days old (or has
+  // never had one) — a 5-day heads-up on the roughly-monthly cycle these
+  // need to stay current on. This only surfaces as an in-app banner/badge
+  // when someone opens the Safety page; it can't push a notification to a
+  // closed app on its own (that needs a small server-side scheduled job —
+  // flagged separately, not something this file alone can do). Comes back
+  // empty while paused (seasonal shutdown), so every banner/badge that
+  // reads from this just naturally goes quiet — nothing else to gate.
+  const subUnitKey = (company, unit) => `${company}: ${unit}`;
+  const fuelTankSubUnitKeys = fuelTankSubcontractors.flatMap((c) => (c.units || []).map((u) => subUnitKey(c.name, u)));
+  const fuelTankDueSoonUnits = fuelTankRemindersPaused ? [] : [...fuelTankLedgerUnits, ...fuelTankSubUnitKeys, ...campTankKeys].filter((u) => {
+    const records = safetyInspections.filter((r) => r.type === 'fuelTank' && r.unit === u);
+    if (records.length === 0) return true;
+    const latest = records.reduce((a, b) => ((a.dateOfInspection || '') > (b.dateOfInspection || '') ? a : b));
+    const days = (Date.now() - new Date(latest.dateOfInspection).getTime()) / 86400000;
+    return days >= 25;
+  });
+  const [mapPins, setMapPins] = useState(() => cacheGet('mapPins', [])); // [{id, mapId, x, y, type, note, addedBy, isPublic, time}]
+  const [inviteRoleDraft, setInviteRoleDraft] = useState('employee');
+  const [inviteUnitDraft, setInviteUnitDraft] = useState('');
+  // Which TRAINING_COURSES keys are required before this new hire gets
+  // into the app — picked by whoever's sending the invite (see the
+  // checklist in the invite form). Cleared after each successful invite.
+  const [inviteTrainingDraft, setInviteTrainingDraft] = useState([]);
+  const [addingUnitAtInvite, setAddingUnitAtInvite] = useState(false);
+  const [newInviteUnitName, setNewInviteUnitName] = useState('');
+  const [newInviteUnitType, setNewInviteUnitType] = useState('');
+  const [newBlockText, setNewBlockText] = useState('');
+  const [addingBlock, setAddingBlock] = useState(false);
+  const [extraDesc, setExtraDesc] = useState('');
+  const [extraHours, setExtraHours] = useState('');
+  const [addingExtra, setAddingExtra] = useState(false);
+  const [downtimeOpen, setDowntimeOpen] = useState(false);
+  const [downtimeReason, setDowntimeReason] = useState('');
+  const [downtimePhoto, setDowntimePhoto] = useState(null);
+  const [editingShiftId, setEditingShiftId] = useState(null);
+  const [expandedAdmin, setExpandedAdmin] = useState(null);
+  const [expandedEmployee, setExpandedEmployee] = useState(null);
+  const [altJobsDropdownOpen, setAltJobsDropdownOpen] = useState(false);
+  const [expandedDriverFolder, setExpandedDriverFolder] = useState(null);
+  const [expandedPreTripUnitFolder, setExpandedPreTripUnitFolder] = useState(null);
+  // Remember the last map you were on (per device), so the app reopens to it instead of the default.
+  const [selectedMapId, setSelectedMapId] = useState(() => cacheGet('lastMapId', null));
+  // Admin-only terrain layers on a calibrated PDF map. Always starts off, so nothing downloads unless asked for.
+  const [mapTerrain, setMapTerrain] = useState({});
+  const [mapTerrainOpen, setMapTerrainOpen] = useState(false);
+  useEffect(() => { if (selectedMapId) cacheSet('lastMapId', selectedMapId); }, [selectedMapId]);
+  // Same "which public map is currently showing" logic used down in the
+  // Maps screen itself, kept here too (hooks can't be called conditionally)
+  // purely to feed the image-resolving hook below.
+  const publicMapsForImage = [...maps, ...localMaps].filter((m) => m.isPublic);
+  const currentMapForImage = (selectedMapId && publicMapsForImage.find((m) => m.id === selectedMapId)) || publicMapsForImage.find((m) => m.isDefault) || publicMapsForImage[0] || null;
+  const [currentMapImageSrc, reloadCurrentMapImage] = useMapImageSrc(currentMapForImage);
+  const [showManageMaps, setShowManageMaps] = useState(false);
+  const [mapFolders, setMapFolders] = useState(() => cacheGet('mapFolders', [])); // [{id, name}] — folders for sorting maps by job/year; also read by the Field Map app
+  const [placingPin, setPlacingPin] = useState(false);
+  const [pendingPinPosition, setPendingPinPosition] = useState(null); // {x, y} in map viewBox coordinates, set once they tap a spot
+  const [viewingPinId, setViewingPinId] = useState(null);
+  const [mapLines, setMapLines] = useState(() => cacheGet('mapLines', [])); // [{id, mapId, type, note, points: [{x,y}...], length, addedBy, isPublic, time}]
+  const [measureMode, setMeasureMode] = useState(false); // tap-to-vertex "Draw & Measure" mode
+  const [measureKind, setMeasureKind] = useState('line'); // while measureMode is on: 'line' = Draw & Measure, 'area' = Measure area
+  const [areaUnit, setAreaUnit] = useState(() => cacheGet('areaUnit', 'ha')); // this device only
+  const [pencilMode, setPencilMode] = useState(false); // freehand drag-to-draw mode
+  const [oilExpandedUnit, setOilExpandedUnit] = useState(null);
+  const [showOilNoData, setShowOilNoData] = useState(false);
+  const [pencilStrokes, setPencilStrokes] = useState([]); // pencil: every stroke drawn so far (lifting your finger no longer ends the drawing)
+  useEffect(() => { if (!pencilMode) setPencilStrokes((st) => (st.length ? [] : st)); }, [pencilMode]); // leaving pencil mode always discards unsaved strokes
+  const [linePoints, setLinePoints] = useState([]); // points accumulated while measureMode or pencilMode is true, not yet saved
+  const [pendingLineSubmit, setPendingLineSubmit] = useState(false); // true once drawing is finished, shows the type/note form
+  const [viewingLineId, setViewingLineId] = useState(null);
+  // Machine tracks — scaffolding for automated GPS tracking via Samsara.
+  // Track sessions start/end automatically alongside a driver log or
+  // production shift; points stay empty until the Samsara API token and
+  // backend endpoint exist (see pollSamsaraLocation below).
+  const [machineTracks, setMachineTracks] = useState(() => cacheGet('machineTracks', []));
+  const [calibratingMap, setCalibratingMap] = useState(false);
+  const [calibrationPointIndex, setCalibrationPointIndex] = useState(0); // 0 or 1 — which of the two reference points we're setting
+  const [pendingCalibrationPixel, setPendingCalibrationPixel] = useState(null); // {px, py} just tapped, awaiting lat/lng entry
+  const [uploadingMapPdf, setUploadingMapPdf] = useState(null); // mapId currently uploading, for a loading indicator
+  const [showMachineTracksPanel, setShowMachineTracksPanel] = useState(false);
+  // Admin tracks panel: false = only the last 12 hours, true = the 40 newest.
+  const [showOlderTracks, setShowOlderTracks] = useState(false);
+  // Tracks are only downloaded while an admin has this switched on (off every time the app opens).
+  const [tracksOn, setTracksOn] = useState(false);
+  const [olderStatus, setOlderStatus] = useState('');
+  const [olderReload, setOlderReload] = useState(0);
+  const liveTracksRef = useRef([]);
+  const archivedTracksRef = useRef([]);
+  const archivedIdsRef = useRef(new Set());
+  const [viewingIdleStop, setViewingIdleStop] = useState(null); // tapped orange idle highlight
+  const [viewingTrackId, setViewingTrackId] = useState(null); // tapped track on the map -> shows that day's production
+  const [hiddenOpenTrackIds, setHiddenOpenTrackIds] = useState([]); // open tracks the admin chose to hide from the map
+  const [shownTrackIds, setShownTrackIds] = useState([]); // closed tracks the admin chose to draw on the map (open ones always show)
+  const [highwayLocations, setHighwayLocations] = useState(() => cacheGet('highwayLocations', [])); // [{id, name, lat, lng, addedBy, time}]
+  const [highwayLines, setHighwayLines] = useState(() => cacheGet('highwayLines', [])); // [{id, points: [{lat,lng}], type, color, strokeWidth, note, addedBy, isPublic, time}]
+  const [placingHighwayPin, setPlacingHighwayPin] = useState(false);
+  const [pickingDestination, setPickingDestination] = useState(false);
+  const [directionsDestination, setDirectionsDestination] = useState(null);
+  const [routeInfo, setRouteInfo] = useState(null);
+  const [pendingHighwayPosition, setPendingHighwayPosition] = useState(null); // {lat, lng}
+  const [viewingHighwayLocationId, setViewingHighwayLocationId] = useState(null);
+  const [viewingMachineName, setViewingMachineName] = useState(null);
+  const [liveFleetPositions, setLiveFleetPositions] = useState([]); // all Samsara positions, refreshed while Highway Map is open
+  const [myLiveLocation, setMyLiveLocation] = useState(null); // {lat, lng} — this device's own GPS position, for the "you are here" marker
+  const [highwayPendingLineSubmit, setHighwayPendingLineSubmit] = useState(false);
+  const [viewingHighwayLineId, setViewingHighwayLineId] = useState(null);
+  const [personalTrackPoints, setPersonalTrackPoints] = useState(() => cacheGet('personalTrackPoints', [])); // raw {lat,lng} points while tracking — converted to one map's pixel space only once tracking stops. Persisted continuously as it grows, not just on save, so a walk in progress survives the app being closed or killed mid-walk.
+  const highwayMapRef = useRef(null);
+  const [highwayFollowing, setHighwayFollowing] = useState(false); // recenter button keeps the map on you until you drag it
+  const gestureMapViewportRef = useRef(null);
+  const pinLongPressTimerRef = useRef(null);
+  const pinLongPressFiredRef = useRef(false);
+
+  const machinePositions = useMemo(() => liveFleetPositions.map((p) => {
+    const typeSlug = machineType(p.name, unitTypes);
+    return {
+      ...p,
+      iconImage: unitIconOverrides[slugForUnit(p.name)] || machineIconOverrides[typeSlug] || MACHINE_ICON_IMAGES[typeSlug] || null,
+      iconSvg: MACHINE_ICON_SVGS[typeSlug] || null,
+      icon: MACHINE_ICONS[typeSlug] || '📍',
+    };
+  }), [liveFleetPositions, unitTypes, machineIconOverrides, unitIconOverrides]);
+  const openTracks = useMemo(() => machineTracks.filter((t) => !t.endedAt), [machineTracks]);
+
+  // When someone signs in (and whenever the app comes back to the screen), ask the server directly
+  // for their own recent shifts, so a phone with a stale or incomplete saved copy still knows whether
+  // they are clocked in. Until the server answers (max ~5 s) the Shift screen says "Checking your
+  // shift…" instead of wrongly showing "Not clocked in".
+  const [shiftCheck, setShiftCheck] = useState({ name: null, done: true });
+  useEffect(() => {
+    if (!currentMechanic || window.__viewAs) return undefined;
+    let cancelled = false;
+    setShiftCheck({ name: currentMechanic, done: navigator.onLine === false });
+    const timer = setTimeout(() => { if (!cancelled) setShiftCheck({ name: currentMechanic, done: true }); }, 5000);
+    const run = async () => {
+      try {
+        const [pr, ts] = await Promise.all([
+          fetchPersonRecords('productionShiftRecords', 'employee', currentMechanic, 6000),
+          fetchPersonRecords('timesheetEntries', 'mechanic', currentMechanic, 6000),
+        ]);
+        if (cancelled) return;
+        setProductionShifts((prev) => { const n = mergeFetchedRecords(prev, pr, 'productionShifts', 'end'); if (n !== prev) cacheSet('productionShifts', n); return n; });
+        setTimesheets((prev) => { const n = mergeFetchedRecords(prev, ts, 'timesheets', 'clockOut'); if (n !== prev) cacheSet('timesheets', n); return n; });
+        setShiftCheck({ name: currentMechanic, done: true });
+      } catch (e) {
+        // offline or too slow — the 5 second timer ends the "checking" state
+      }
+    };
+    run();
+    const onVis = () => { if (document.visibilityState === 'visible') run(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { cancelled = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVis); };
+  }, [currentMechanic]);
+  const [expandedPreTripId, setExpandedPreTripId] = useState(null);
+  const [editingDriverLogId, setEditingDriverLogId] = useState(null);
+  const [driverLogWeekOffset, setDriverLogWeekOffset] = useState(0);
+  const [productionSettings, setProductionSettings] = useState({ billingEmail: '', oilChangeIntervalHours: DEFAULT_OIL_CHANGE_INTERVAL_HOURS });
+  EXTRA_TYPES = (productionSettings && productionSettings.extraTypes) || [];
+
+  useEffect(() => {
+    const unsubscribe = firebase.auth().onAuthStateChanged((u) => {
+      setFirebaseUser(u);
+      // A fresh device/browser (or one that just had its site data
+      // cleared) has no session at all yet, and the database rules
+      // require *some* authenticated user to read even the mechanic
+      // list needed to show the login screen in the first place. An
+      // anonymous session satisfies that without granting anyone any
+      // real identity — the moment someone actually taps their name and
+      // enters their PIN, signInWithEmailAndPassword below replaces this
+      // anonymous session with their real one.
+      if (!u) {
+        firebase.auth().signInAnonymously().catch(() => {
+          // Offline, most likely — the retry logic already built into
+          // the data-loading listeners below will pick this back up
+          // once a connection is available.
+        });
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // ---- Stay signed in for a set number of hours ----
+  // While someone is signed in, the time of their last activity is kept in
+  // localStorage (refreshed every minute and whenever the app comes back to
+  // the foreground). Reopening the app within the configured number of hours
+  // of that skips the name/Face ID screen and drops them straight back in.
+  // Logging out (or switching user) clears it. The hours setting lives in
+  // Admin > settings (productionSettings.sessionHours, default 12) and is
+  // mirrored to localStorage so it is known before anyone has signed in.
+  const sessionHadUserRef = useRef(false);
+  const autoSignInTriedRef = useRef(false);
+  const stayHours = () => { const h = parseFloat(localStorage.getItem('sessionHours')); return isNaN(h) ? 12 : h; };
+  useEffect(() => {
+    try { if (productionSettings.sessionHours != null) localStorage.setItem('sessionHours', String(productionSettings.sessionHours)); } catch (e) { /* ignore */ }
+  }, [productionSettings.sessionHours]);
+  useEffect(() => {
+    try {
+      if (window.__viewAs) return; // previewing as someone: never store them as the signed-in person
+      if (currentMechanic) {
+        sessionHadUserRef.current = true;
+        localStorage.setItem('sessionMechanic', currentMechanic);
+        localStorage.setItem('sessionLastActive', String(Date.now()));
+        const beat = () => { if (document.visibilityState === 'visible') localStorage.setItem('sessionLastActive', String(Date.now())); };
+        const timer = setInterval(beat, 60000);
+        document.addEventListener('visibilitychange', beat);
+        return () => { clearInterval(timer); document.removeEventListener('visibilitychange', beat); };
+      }
+      if (sessionHadUserRef.current) { // an actual logout / switch user — not just the first render
+        sessionHadUserRef.current = false;
+        localStorage.removeItem('sessionMechanic');
+        localStorage.removeItem('sessionLastActive');
+        localStorage.removeItem('sessionOpenShift');
+      }
+    } catch (e) { /* ignore */ }
+  }, [currentMechanic]);
+  useEffect(() => {
+    if (autoSignInTriedRef.current || currentMechanic || !firebaseUser || !firebaseUser.email || mechanics.length === 0) return;
+    if (isCampIpad()) { autoSignInTriedRef.current = true; return; } // camp tablet: always name + PIN
+    let name = null, last = 0;
+    try { name = localStorage.getItem('sessionMechanic'); last = parseInt(localStorage.getItem('sessionLastActive'), 10) || 0; } catch (e) { return; }
+    if (!name) { autoSignInTriedRef.current = true; return; }
+    autoSignInTriedRef.current = true;
+    let openHours = 0;
+    try { if (localStorage.getItem('sessionOpenShift') === name) openHours = 24; } catch (e) { /* ignore */ }
+    const withinWindow = Date.now() - last < Math.max(stayHours(), openHours) * 3600 * 1000;
+    if (!withinWindow || !mechanics.includes(name) || firebaseUser.email !== emailForMechanic(name)) {
+      try { localStorage.removeItem('sessionMechanic'); localStorage.removeItem('sessionLastActive'); } catch (e) { /* ignore */ }
+      return;
+    }
+    (async () => {
+      try { localStorage.setItem('deviceMechanic', name); } catch (e) { /* ignore */ }
+      addDeviceUser(name);
+      setCurrentMechanic(name);
+      setScreen(await freshLandingScreenFor(name));
+      checkAndPromptEmail(name);
+      checkAndPromptPush(name);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firebaseUser, mechanics.length, currentMechanic]);
+  const [pinModal, setPinModal] = useState(null); // { mode: 'verify'|'setup', mechanic, stage, firstEntry }
+  // The "create a PIN" screen can open before the app has finished loading that this person
+  // already has a login. As soon as it learns they do (and they aren't signed in as themselves
+  // — which would make it a genuine Change PIN), switch to entering their existing PIN.
+  
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [mechanicTapInProgress, setMechanicTapInProgress] = useState(false);
+  const [offerBiometric, setOfferBiometric] = useState(null);
+  const [bioMsg, setBioMsg] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [admins, setAdmins] = useState(() => cacheGet('admins', []));
+  const [showRemoveConfirm, setShowRemoveConfirm] = useState(null);
+  const [showRemoveAllConfirm, setShowRemoveAllConfirm] = useState(false);
+  const [editingTemplateId, setEditingTemplateId] = useState(null);
+  const [pdtEditingTemplateId, setPdtEditingTemplateId] = useState(null);
+  const [pdtEditingChecklistId, setPdtEditingChecklistId] = useState(null);
+  const [pdtEditingDescription, setPdtEditingDescription] = useState(false);
+  const [showAllMechanics, setShowAllMechanics] = useState(false);
+  const [unitPicker, setUnitPicker] = useState(false);
+  const [todaysJobChoice, setTodaysJobChoice] = useState(null); // null (use primary) | a specific unit name | '__mechanic__' — only relevant for people with alternates set; resets naturally on reload, which is fine since it's re-asked whenever there's no open shift yet
+  const [showPreTripForm, setShowPreTripForm] = useState(false);
+  const [preTripTrailerOnly, setPreTripTrailerOnly] = useState(false);
+  const [showInspectionMode, setShowInspectionMode] = useState(false);
+  const [showProductionClockOutReview, setShowProductionClockOutReview] = useState(false);
+  const [showSwitchMachine, setShowSwitchMachine] = useState(false);
+  const [showSwitchBlock, setShowSwitchBlock] = useState(false);
+  const [newSwitchBlockText, setNewSwitchBlockText] = useState('');
+  const [pendingSwitchMachine, setPendingSwitchMachine] = useState(null);
+  const [showLostAccess, setShowLostAccess] = useState(false);
+  const [lostAccessEmail, setLostAccessEmail] = useState('');
+  const [lostAccessSubmitting, setLostAccessSubmitting] = useState(false);
+  const [lostAccessSubmitted, setLostAccessSubmitted] = useState(false);
+  const [showAdHocChecklist, setShowAdHocChecklist] = useState(false);
+  const [timesheets, setTimesheets] = useState(() => applyPendingWrites('timesheets', cacheGet('timesheets', [])));
+  const [timesheetSettings, setTimesheetSettings] = useState({ email: '', autoEmail: false });
+  const [mapUnit, setMapUnit] = useState(() => cacheGet('mapUnit', 'feet'));
+  const [showMapSettings, setShowMapSettings] = useState(false);
+  const [showMapPicker, setShowMapPicker] = useState(false);
+  const [mapQuery, setMapQuery] = useState('');
+  const [pickerFolderId, setPickerFolderId] = useState(null); // folder page open inside the map picker
+  const [selectedPinType, setSelectedPinType] = useState(() => cacheGet('selectedPinType', 'hazard'));
+  const [showPinTypePicker, setShowPinTypePicker] = useState(false);
+  const [pinTypeEdit, setPinTypeEdit] = useState(null); // { key } while adding a type or changing an icon
+  const [customPinTypes, setCustomPinTypes] = useState(() => { const c = cacheGet('mapPinTypes', {}); applyCustomPinTypes(c); return c; });
+  const [showMapToolsMenu, setShowMapToolsMenu] = useState(false);
+  const [showTimesheetMigration, setShowTimesheetMigration] = useState(false);
+  const [lunchPrompt, setLunchPrompt] = useState(false);
+  const [showAddMissedDay, setShowAddMissedDay] = useState(false);
+  const [showAddMissedDayAdmin, setShowAddMissedDayAdmin] = useState(false);
+  const [editingEntryId, setEditingEntryId] = useState(null);
+  const [tsFilterMechanic, setTsFilterMechanic] = useState('');
+  const [tsFilterStart, setTsFilterStart] = useState('');
+  const [tsFilterEnd, setTsFilterEnd] = useState('');
+  const [tsEmailDraft, setTsEmailDraft] = useState(null);
+  const [showClockInPrompt, setShowClockInPrompt] = useState(false);
+  const [timesheetsReady, setTimesheetsReady] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState(null);
+  const [editingOrderChecklistId, setEditingOrderChecklistId] = useState(null);
+  const [showFireworks, setShowFireworks] = useState(false);
+  const [timesheetApprovals, setTimesheetApprovals] = useState({});
+  const [tsWeekOffset, setTsWeekOffset] = useState(0);
+  const [showWeekTable, setShowWeekTable] = useState(false);
+  const [showSidebar, setShowSidebar] = useState(false);
+  const [mySummaryStart, setMySummaryStart] = useState('');
+  const [mySummaryEnd, setMySummaryEnd] = useState('');
+
+  useEffect(() => {
+    const apRef = firebase.database().ref('timesheetApprovals');
+    const onAp = apRef.on('value', (snap) => {
+      setTimesheetApprovals(snap.val() || {});
+    });
+    return () => apRef.off('value', onAp);
+  }, []);
+
+  // How far back each phone loads (database cost). Crew: about a week. Admin and safety: two
+  // weeks. Screens that need more (approvals, timesheets, payroll, banked hours, production
+  // chart) switch to this month and last month, and stay that way until sign-out. "Load older"
+  // adds one more week each press. Finished work orders only load when asked for.
+  const seesAll = !!currentMechanic && (admins.includes(currentMechanic) || roles[slugForMechanic(currentMechanic)] === 'safety');
+  const [wideShifts, setWideShifts] = useState(false);
+  const [wideInspections, setWideInspections] = useState(false);
+  const [olderWeeks, setOlderWeeks] = useState(0);
+  const [showDone, setShowDone] = useState(false);
+  const daysAgo = (n) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - n); return d; };
+  const needsWideShifts = ['approvals', 'timesheets', 'team', 'myTimesheets', 'bankedHours', 'prodChart'].includes(screen)
+    || (screen === 'admin' && !!expandedAdmin && !['clocked', 'employees', 'preTrips'].includes(expandedAdmin))
+    || (!!mySummaryStart && mySummaryStart < localDateStr(daysAgo(7)));
+  const needsWideInspections = screen === 'approvals' || (screen === 'admin' && ['preTrips', 'driverLog', 'payroll', 'billing'].includes(expandedAdmin));
+  useEffect(() => { if (needsWideShifts) setWideShifts(true); }, [needsWideShifts]);
+  useEffect(() => { if (needsWideInspections) setWideInspections(true); }, [needsWideInspections]);
+  const shiftStart = new Date(wideShifts ? recentCutoffDate().setHours(0, 0, 0, 0) : daysAgo(seesAll ? 14 : 8).getTime());
+  shiftStart.setDate(shiftStart.getDate() - olderWeeks * 7);
+  const shiftFrom = shiftStart.getTime().toString(36);
+  const logStart = new Date(recentCutoffDate().setHours(0, 0, 0, 0));
+  logStart.setDate(logStart.getDate() - olderWeeks * 7);
+  const logFrom = logStart.getTime().toString(36);
+  const inspFrom = wideInspections || olderWeeks ? logFrom : daysAgo(2).getTime().toString(36);
+  // Winch truck people need all of their own shifts, because banked hours add up over time.
+  const hasCappedShifts = productionShifts.some((x) => x.employee === currentMechanic && shiftIsCapped(x.machine));
+
+  useEffect(() => {
+    // Reads from the new per-record collection now — see the timesheet
+    // restructuring notes near saveTimesheetEntryRecord. Firebase returns
+    // this as a plain object keyed by each entry's own id, so it's
+    // converted to an array here, in exactly one place, so every other
+    // part of the app that reads `timesheets` keeps working completely
+    // unchanged — none of them need to know or care how it's actually
+    // stored underneath.
+    const tsBase = firebase.database().ref('timesheetEntries');
+    // Low data mode: nothing is downloaded until someone signs in, and then only the last
+    // 14 days (ids start with a base36 timestamp, so no database index is needed).
+    setTimesheetsReady(false);
+    if (isLowData() && !currentMechanic) return undefined;
+    const tsRef = isLowData() ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic)
+      : (historyAll ? tsBase : tsBase.orderByKey().startAt(shiftFrom));
+    // Your own newest entries always come too, so an older open shift is never missed.
+    const tsOwnRef = (!isLowData() && !historyAll && currentMechanic && !seesAll)
+      ? lowDataPersonRef(tsBase, 'mechanic', currentMechanic) : null;
+    let onTs = null;
+    let onTsOwn = null;
+    let main = null;
+    let own = null;
+    const publish = () => {
+      if (!main || (tsOwnRef && !own)) return; // never replace the saved copy with only part of the list
+      const val = applyPendingWrites('timesheets', Object.values({ ...own, ...main }));
+      setTimesheets(val);
+      cacheSet('timesheets', val);
+      setTimesheetsReady(true);
+    };
+    (async () => {
+      await selfHealMigration('timesheets', 'timesheetEntries', 'timesheet entries');
+      onTs = tsRef.on('value', (snap) => { main = snap.val() || {}; publish(); });
+      if (tsOwnRef) onTsOwn = tsOwnRef.on('value', (snap) => { own = snap.val() || {}; publish(); });
+    })();
+    return () => { if (onTs) tsRef.off('value', onTs); if (onTsOwn) tsOwnRef.off('value', onTsOwn); };
+  }, [currentMechanic, seesAll, historyAll, shiftFrom]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('driverLogApprovals');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setDriverLogApprovals(val);
+      cacheSet('driverLogApprovals', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('itemApprovals');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setItemApprovals(val);
+      cacheSet('itemApprovals', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapFolders');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {}).filter((f) => f && f.id && f.name);
+      setMapFolders(val);
+      cacheSet('mapFolders', val);
+    }, () => {});
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapRecords');
+    let on = null;
+    (async () => {
+      await selfHealMigration('maps', 'mapRecords', 'maps');
+      on = ref.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setMaps(val);
+        cacheSet('maps', val);
+      });
+    })();
+    return () => { if (on) ref.off('value', on); };
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('safetyDocRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setSafetyDocs(val);
+      cacheSet('safetyDocs', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('driverDocumentRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setDriverDocuments(val);
+      cacheSet('driverDocuments', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('safetyInspectionRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setSafetyInspections(val);
+      cacheSet('safetyInspections', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('inspectionChecklistOrder');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setInspectionChecklistOrder(val);
+      cacheSet('inspectionChecklistOrder', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('safetyCategoryOrder');
+    const on = ref.on('value', (snap) => {
+      const val = Array.isArray(snap.val()) ? snap.val() : (snap.val() ? Object.values(snap.val()) : []);
+      setSafetyCategoryOrder(val);
+      cacheSet('safetyCategoryOrder', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('safetyAccordionOrder');
+    const on = ref.on('value', (snap) => {
+      const val = Array.isArray(snap.val()) ? snap.val() : (snap.val() ? Object.values(snap.val()) : []);
+      setSafetyAccordionOrder(val);
+      cacheSet('safetyAccordionOrder', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('workerOrientations');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setWorkerOrientations(val);
+      cacheSet('workerOrientations', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('trainingRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setTrainingRecords(val);
+      cacheSet('trainingRecords', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('trainingMatrixRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setTrainingMatrix(val);
+      cacheSet('trainingMatrix', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  // Voices load asynchronously (and differently per OS) — Chrome/Android
+  // fires 'voiceschanged' once the list is ready, Safari/iOS sometimes has
+  // it available immediately. Covering both with an initial read + the
+  // event listener means the picker doesn't come up empty on either.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) return;
+    const loadVoices = () => setTtsVoices(window.speechSynthesis.getVoices());
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+    return () => { window.speechSynthesis.onvoiceschanged = null; };
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('incidentReportRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setIncidentReports(val);
+      cacheSet('incidentReports', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('nearMissRequests');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setNearMissRequests(val);
+      cacheSet('nearMissRequests', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('fuelTankExtraUnits');
+    const on = ref.on('value', (snap) => {
+      const val = (snap.val() || []).filter((u) => typeof u === 'string' && u.trim());
+      setFuelTankExtraUnits(val);
+      cacheSet('fuelTankExtraUnits', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('fuelTankSubcontractors');
+    const on = ref.on('value', (snap) => {
+      const raw = snap.val() || [];
+      const list = (Array.isArray(raw) ? raw : Object.values(raw))
+        .filter((c) => c && typeof c.name === 'string' && c.name.trim())
+        .map((c) => ({ name: c.name, units: (Array.isArray(c.units) ? c.units : Object.values(c.units || {})).filter((u) => typeof u === 'string' && u.trim()) }));
+      setFuelTankSubcontractors(list);
+      cacheSet('fuelTankSubcontractors', list);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('fuelTankReminderSettings');
+    const on = ref.on('value', (snap) => {
+      const paused = !!(snap.val() && snap.val().paused);
+      setFuelTankRemindersPaused(paused);
+      cacheSet('fuelTankRemindersPaused', paused);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  // Proactively pulls every safety doc's actual file into the service
+  // worker's cache the moment the list loads (while there's signal), so
+  // crew can open them later with zero bars — the SW's generic fetch
+  // handler caches any successful response, this just makes sure that
+  // happens well before anyone's standing in the bush needing the SDS
+  // sheet. Each doc is only fetched once per app session (warmedSafetyDocIds),
+  // not on every re-render.
+  useEffect(() => {
+    if (!isOnline) return;
+    safetyDocs.forEach((doc) => {
+      if (warmedSafetyDocIds.current.has(doc.id)) return;
+      warmedSafetyDocIds.current.add(doc.id);
+      fetch(doc.url).catch(() => {
+        // No signal after all, or the fetch failed for some other reason —
+        // it'll just get cached the next time someone actually opens it
+        // (or the next time this effect re-runs) instead.
+        warmedSafetyDocIds.current.delete(doc.id);
+      });
+    });
+  }, [safetyDocs, isOnline]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('pins');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || [];
+      setPins(val);
+      cacheSet('pins', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapPinTypes');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      applyCustomPinTypes(val);
+      setCustomPinTypes(val);
+      cacheSet('mapPinTypes', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapPinRecords');
+    let on = null;
+    (async () => {
+      await selfHealMigration('mapPins', 'mapPinRecords', 'map pins');
+      on = ref.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setMapPins(val);
+        cacheSet('mapPins', val);
+      });
+    })();
+    return () => { if (on) ref.off('value', on); };
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('mapLineRecords');
+    let on = null;
+    (async () => {
+      await selfHealMigration('mapLines', 'mapLineRecords', 'map lines');
+      on = ref.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setMapLines(val);
+        cacheSet('mapLines', val);
+      });
+    })();
+    return () => { if (on) ref.off('value', on); };
+  }, []);
+
+  // Tracks hold thousands of GPS points each and only admins can see them, and only
+  // while an admin switches them on in the Machine Tracks panel. Every other device downloads none (and
+  // drops any copy an earlier version of the app saved on the device).
+  const canLoadTracks = tracksOn && !!currentMechanic && admins.includes(currentMechanic);
+  useEffect(() => {
+    if (!canLoadTracks) {
+      setMachineTracks((prev) => (prev.length ? [] : prev));
+      cacheSet('machineTracks', []);
+      return;
+    }
+    // Track ids start with the time they were made (base 36), so keys sort by
+    // time: only tracks from the last 12 hours are listened to live. "Load older
+    // tracks" (the effect below) adds the 40 newest, from this phone's saved copies.
+    const ref = firebase.database().ref('machineTrackRecords').orderByKey().startAt((Date.now() - 12 * 60 * 60 * 1000).toString(36));
+    let on = null;
+    (async () => {
+      await selfHealMigration('machineTracks', 'machineTrackRecords', 'machine tracks');
+      on = ref.on('value', (snap) => {
+        const val = Object.values(snap.val() || {}).filter((t) => t && t.id && t.startedAt);
+        liveTracksRef.current = val;
+        setMachineTracks(mergeTracks(val, archivedTracksRef.current));
+        // Save finished tracks on this phone so "Load older tracks" never re-downloads them.
+        val.forEach((t) => {
+          if (isFinalTrack(t) && !archivedIdsRef.current.has(t.id)) {
+            archivedIdsRef.current.add(t.id);
+            trackArchivePut(t);
+          }
+        });
+      });
+    })();
+    return () => { if (on) ref.off('value', on); };
+  }, [canLoadTracks]);
+
+  // "Load older tracks": the 40 newest. Finished tracks come from this phone's
+  // saved (compressed) copies; only ones never seen before are downloaded.
+  useEffect(() => {
+    if (!canLoadTracks || !showOlderTracks) {
+      if (archivedTracksRef.current.length) {
+        archivedTracksRef.current = [];
+        setMachineTracks(mergeTracks(liveTracksRef.current, []));
+      }
+      setOlderStatus('');
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setOlderStatus('Checking for older tracks…');
+      let keys = [];
+      try { keys = (await fetchTrackKeysShallow()).slice(-40); } catch (e) { keys = null; }
+      if (cancelled) return;
+      const cached = await trackArchiveGetMany(keys || []);
+      if (cancelled) return;
+      cached.forEach((t, id) => archivedIdsRef.current.add(id));
+      let shown = Array.from(cached.values());
+      archivedTracksRef.current = shown;
+      setMachineTracks(mergeTracks(liveTracksRef.current, shown));
+      if (keys === null) { setOlderStatus('No signal — showing the older tracks saved on this phone.'); return; }
+      const missing = keys.filter((k) => !cached.has(k));
+      let done = 0;
+      for (let i = 0; i < missing.length && !cancelled; i += 3) {
+        const batch = missing.slice(i, i + 3);
+        await Promise.all(batch.map(async (k) => {
+          try {
+            const snap = await firebase.database().ref('machineTrackRecords/' + k).once('value');
+            const t = snap.val();
+            if (t && t.id && t.startedAt) {
+              shown = shown.concat([t]);
+              if (isFinalTrack(t)) { archivedIdsRef.current.add(t.id); trackArchivePut(t); }
+            }
+          } catch (e) { /* skipped — tried again next time */ }
+          done++;
+        }));
+        if (cancelled) return;
+        archivedTracksRef.current = shown;
+        setMachineTracks(mergeTracks(liveTracksRef.current, shown));
+        setOlderStatus(`Downloading new tracks… ${done} of ${missing.length}`);
+      }
+      if (!cancelled) setOlderStatus(missing.length ? `Done. ${cached.size} tracks came from this phone, ${missing.length} downloaded (saved for next time).` : `All ${cached.size} tracks came from this phone — nothing downloaded.`);
+    })();
+    return () => { cancelled = true; };
+  }, [canLoadTracks, showOlderTracks, olderReload]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('highwayLocationRecords');
+    let on = null;
+    (async () => {
+      await selfHealMigration('highwayLocations', 'highwayLocationRecords', 'highway locations');
+      on = ref.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setHighwayLocations(val);
+        cacheSet('highwayLocations', val);
+      });
+    })();
+    return () => { if (on) ref.off('value', on); };
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('highwayLineRecords');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setHighwayLines(val);
+      cacheSet('highwayLines', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const settingsRef = firebase.database().ref('timesheetSettings');
+    const onSettings = settingsRef.on('value', (snap) => {
+      setTimesheetSettings(snap.val() || { email: '', autoEmail: false });
+    });
+    return () => settingsRef.off('value', onSettings);
+  }, []);
+
+  useEffect(() => {
+    const mapUnitRef = firebase.database().ref('mapSettings/unit');
+    const onMapUnit = mapUnitRef.on('value', (snap) => {
+      const val = snap.val();
+      if (val === 'feet' || val === 'meters') {
+        setMapUnit(val);
+        cacheSet('mapUnit', val);
+      }
+    });
+    return () => mapUnitRef.off('value', onMapUnit);
+  }, []);
+
+  useEffect(() => {
+    const connectedRef = firebase.database().ref('.info/connected');
+    const onConnected = connectedRef.on('value', (snap) => {
+      setIsOnline(snap.val() === true);
+      if (snap.val() === true) flushPendingWrites().then(() => setPendingWriteCount(loadPendingWrites().length));
+    });
+    return () => connectedRef.off('value', onConnected);
+  }, []);
+
+  // Two more safety nets alongside the connectivity listener above: catch
+  // anything still sitting in the queue from a previous session the
+  // moment the app opens, and check again periodically in case a
+  // connectivity change is ever missed (e.g. the phone reports "online"
+  // technically but the connection is too weak for the write to actually
+  // land the first time). Also keeps pendingWriteCount current for the
+  // "still syncing" banner — a queue item that's saved locally but never
+  // gets the chance to actually send (app closed, phone storage cleared
+  // by the OS) is genuinely lost, so surfacing this matters.
+  useEffect(() => {
+    const onQueueChange = () => setPendingWriteCount(loadPendingWrites().length);
+    window.addEventListener('pendingwrites', onQueueChange);
+    // Coming back to the app (unlocking, switching back) sends anything waiting right away.
+    const onVisible = () => { if (document.visibilityState === 'visible') flushPendingWrites().then(onQueueChange).catch(() => {}); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { window.removeEventListener('pendingwrites', onQueueChange); document.removeEventListener('visibilitychange', onVisible); };
+  }, []);
+  useEffect(() => {
+    const tick = () => flushPendingWrites().then(() => setPendingWriteCount(loadPendingWrites().length));
+    tick();
+    const interval = setInterval(tick, 15000);
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    const pinsRef = firebase.database().ref('pins');
+    const onPins = pinsRef.on('value', (snap) => {
+      setPins(snap.val() || {});
+    });
+    return () => pinsRef.off('value', onPins);
+  }, []);
+
+  // Check for a login-recovery link (?loginToken=...) on load. Validated
+  // directly against Firebase — reads are open, and the token itself is
+  // the proof of identity here (only reachable via the emailed link).
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('loginToken');
+    if (!token) return;
+    (async () => {
+      try {
+        const snap = await firebase.database().ref('loginTokens/' + token).once('value');
+        const data = snap.val();
+        if (!data || Date.now() > data.expiresAt) {
+          setLoginTokenState('invalid');
+        } else {
+          setLoginTokenState({ token, mechanic: data.mechanic });
+        }
+      } catch (e) {
+        setLoginTokenState('invalid');
+      }
+      // Clean the token out of the visible URL either way.
+      window.history.replaceState({}, '', window.location.pathname);
+    })();
+  }, []);
+
+  // Check for a new-employee invite link (?inviteToken=...) on load — same
+  // pattern as the login-recovery link above. Only reachable via a link an
+  // admin generated, since new accounts can no longer be self-created just
+  // by knowing the app's URL.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('inviteToken');
+    if (!token) return;
+    (async () => {
+      try {
+        const snap = await firebase.database().ref('inviteTokens/' + token).once('value');
+        const data = snap.val();
+        if (!data || Date.now() > data.expiresAt) {
+          setInviteTokenState('invalid');
+        } else {
+          setInviteTokenState({ token, name: data.name, role: data.role || 'employee', unit: data.unit || null, requiredTraining: data.requiredTraining || null });
+        }
+      } catch (e) {
+        setInviteTokenState('invalid');
+      }
+      window.history.replaceState({}, '', window.location.pathname);
+    })();
+  }, []);
+
+  // A valid invite goes straight into PIN setup for the name the admin
+  // assigned — no free-form name entry needed, since that's exactly the
+  // open door this whole feature is meant to close.
+  useEffect(() => {
+    if (inviteTokenState && inviteTokenState !== 'invalid') {
+      setPinInput('');
+      setPinError('');
+      setPinModal({ mode: 'setup', mechanic: inviteTokenState.name, role: inviteTokenState.role, unit: inviteTokenState.unit, stage: 'first', firstEntry: '' });
+    }
+  }, [inviteTokenState]);
+
+  useEffect(() => {
+    const amRef = firebase.database().ref('authMigrated');
+    const onAm = amRef.on('value', (snap) => {
+      const val = snap.val() || {};
+      setAuthMigrated(val);
+      cacheSet('authMigrated', val);
+    });
+    return () => amRef.off('value', onAm);
+  }, []);
+
+  useEffect(() => {
+    const pdtRef = firebase.database().ref('customPdtStrings');
+    const onPdt = pdtRef.on('value', (snap) => {
+      setCustomPdtStrings(snap.val() || {});
+    });
+    return () => pdtRef.off('value', onPdt);
+  }, []);
+
+  useEffect(() => {
+    const emailsRef = firebase.database().ref('mechanicEmails');
+    const onEmails = emailsRef.on('value', (snap) => {
+      setMechanicEmails(snap.val() || {});
+    });
+    return () => emailsRef.off('value', onEmails);
+  }, []);
+
+  useEffect(() => {
+    const tokensRef = firebase.database().ref('pushTokens');
+    const onTokens = tokensRef.on('value', (snap) => {
+      setPushTokens(snap.val() || {});
+    });
+    return () => tokensRef.off('value', onTokens);
+  }, []);
+
+  useEffect(() => {
+    const schedulesRef = firebase.database().ref('mechanicSchedules');
+    const onSchedules = schedulesRef.on('value', (snap) => {
+      setMechanicSchedules(snap.val() || {});
+    });
+    return () => schedulesRef.off('value', onSchedules);
+  }, []);
+
+  useEffect(() => {
+    const pushMsgRef = firebase.database().ref('pushMessages');
+    const onPushMsg = pushMsgRef.on('value', (snap) => {
+      setPushMessages(snap.val() || {});
+    });
+    return () => pushMsgRef.off('value', onPushMsg);
+  }, []);
+
+  useEffect(() => {
+    const pdtJokesRef = firebase.database().ref('customPdtJokes');
+    const onPdtJokes = pdtJokesRef.on('value', (snap) => {
+      const val = snap.val();
+      setCustomPdtJokes(Array.isArray(val) ? val : []);
+    });
+    return () => pdtJokesRef.off('value', onPdtJokes);
+  }, []);
+
+  useEffect(() => {
+    const adminsRef = firebase.database().ref('admins');
+    const onAdmins = adminsRef.on('value', (snap) => {
+      const val = snap.val();
+      if (val && val.length > 0) {
+        setAdmins(val);
+        cacheSet('admins', val);
+      } else {
+        // Seed the very first admin so someone can always manage the team.
+        adminsRef.set(['Joe']);
+        setAdmins(['Joe']);
+        cacheSet('admins', ['Joe']);
+      }
+    });
+    return () => adminsRef.off('value', onAdmins);
+  }, []);
+
+  useEffect(() => {
+    if (pinModal && pinInput.length === 6) {
+      submitPin();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinInput]);
+
+  useEffect(() => {
+    const db = firebase.database();
+    const metaRef = db.ref('meta');
+    const ready = { meta: false, orders: false, templates: false };
+    const checkReady = () => {
+      if (ready.meta && ready.orders && ready.templates) setLoading(false);
+    };
+    // A permission or connection error on any of these three reads used to
+    // fail completely silently — Firebase's .on() success callback just
+    // never fires, "ready" never becomes true, and the app sits on
+    // "Loading board..." forever with no way for anyone to know why. The
+    // error callback here (the second, previously-omitted argument to
+    // .on()) surfaces exactly what went wrong using the same fatal-error
+    // screen the rest of the app falls back to, instead of a silent hang.
+    const onLoadError = (label) => (err) => {
+      if (typeof showFatalError === 'function') {
+        showFatalError(`Couldn't load ${label} — ${err && err.message ? err.message : err}\n\nThis usually means either no signal, or the database rules are blocking a signed-out read.`);
+      }
+    };
+
+    const onMeta = metaRef.on('value', (snap) => {
+      const meta = snap.val() || { mechanics: [], units: [] };
+      const cleanMechanics = (meta.mechanics || []).filter((m) => typeof m === 'string' && m.trim());
+      const cleanUnits = (meta.units || []).filter((u) => typeof u === 'string' && u.trim());
+      setMechanics(cleanMechanics);
+      setUnits(cleanUnits);
+      cacheSet('mechanics', cleanMechanics);
+      cacheSet('units', cleanUnits);
+      ready.meta = true;
+      checkReady();
+    }, onLoadError('the employee list'));
+    // Work orders and checklists load separately, only for people who use the board.
+    ready.orders = true;
+    ready.templates = true;
+    checkReady();
+    return () => { metaRef.off('value', onMeta); };
+  }, []);
+
+  useEffect(() => {
+    if (!loading) { setLoadingTooLong(false); return; }
+    const timer = setTimeout(() => setLoadingTooLong(true), 12000);
+    // A device someone is already signed in on shouldn't sit on "Loading board…" with
+    // no signal: after 6 s open the app with whatever is saved on the device. The
+    // lists fill in by themselves as soon as signal returns.
+    const openAnyway = setTimeout(() => {
+      try { if (localStorage.getItem('deviceMechanic') || firebase.auth().currentUser) setLoading(false); } catch (e) { /* ignore */ }
+    }, 6000);
+    return () => { clearTimeout(timer); clearTimeout(openAnyway); };
+  }, [loading]);
+
+  // Who may open the work order board: boardAccess/<slug> = true. Until an admin
+  // has saved the list once (_on), nothing changes from how it was before.
+  const [boardAccess, setBoardAccess] = useState(() => cacheGet('boardAccess', {}));
+  const [boardDraft, setBoardDraft] = useState({});
+  useEffect(() => {
+    const ref = firebase.database().ref('boardAccess');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setBoardAccess(val);
+      cacheSet('boardAccess', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  // ---- Unified Shift screen listeners ----
+  useEffect(() => {
+    const ref = firebase.database().ref('roles');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setRoles(val);
+      cacheSet('roles', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('unitAssignments');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setUnitAssignments(val);
+      cacheSet('unitAssignments', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('requiredTraining');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setRequiredTrainingState(val);
+      cacheSet('requiredTraining', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('assignedTraining');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setAssignedTraining(val);
+      cacheSet('assignedTraining', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('emergencyContacts');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || [];
+      setEmergencyContacts(val);
+      cacheSet('emergencyContacts', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('vehicleDriverAssignments');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setVehicleDriverAssignments(val);
+      cacheSet('vehicleDriverAssignments', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('samsaraDiagnostics');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setSamsaraDiagnostics(val);
+      cacheSet('samsaraDiagnostics', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('voltageMonitoringDisabled');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setVoltageMonitoringDisabled(val);
+      cacheSet('voltageMonitoringDisabled', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const dref = firebase.database().ref('oilChangeDates');
+    const don = dref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setOilChangeDates(val);
+      cacheSet('oilChangeDates', val);
+    });
+    const ref = firebase.database().ref('oilChangeBaselines');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setOilChangeBaselines(val);
+      cacheSet('oilChangeBaselines', val);
+    });
+    const rref = firebase.database().ref('oilChangeReminders');
+    const ron = rref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setOilReminders(val);
+      cacheSet('oilChangeReminders', val);
+    });
+    const href = firebase.database().ref('oilChangeManualHours');
+    const hon = href.on('value', (snap) => {
+      const val = snap.val() || {};
+      setOilManualHours(val);
+      cacheSet('oilChangeManualHours', val);
+    });
+    return () => { ref.off('value', on); dref.off('value', don); rref.off('value', ron); href.off('value', hon); };
+  }, []);
+
+
+  useEffect(() => {
+    const hRef = firebase.database().ref('driverHomeTerminals');
+    const hOn = hRef.on('value', (snap) => { const val = snap.val() || {}; setDriverHomeTerminals(val); cacheSet('driverHomeTerminals', val); });
+    const pRef = firebase.database().ref('unitPlates');
+    const pOn = pRef.on('value', (snap) => { const val = snap.val() || {}; setUnitPlates(val); cacheSet('unitPlates', val); });
+    return () => { hRef.off('value', hOn); pRef.off('value', pOn); };
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('receipts');
+    const on = ref.on('value', (snap) => {
+      const val = Object.values(snap.val() || {});
+      setReceipts(val);
+      cacheSet('receipts', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('appSettings/woodlandsTrainingUrl');
+    const on = ref.on('value', (snap) => {
+      const val = typeof snap.val() === 'string' ? snap.val() : '';
+      setWoodlandsUrlSetting(val);
+      cacheSet('woodlandsUrl', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('videoWatched');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setVideoWatched(val);
+      cacheSet('videoWatched', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('altUnitAssignments');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setAltUnitAssignments(val);
+      cacheSet('altUnitAssignments', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('unitTypes');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setUnitTypes(val);
+      cacheSet('unitTypes', val);
+    });
+    return () => ref.off('value', on);
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('machineIconOverrides');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setMachineIconOverrides(val);
+      cacheSet('machineIconOverrides', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('unitIconOverrides');
+    const on = ref.on('value', (snap) => {
+      const val = snap.val() || {};
+      setUnitIconOverrides(val);
+      cacheSet('unitIconOverrides', val);
+    });
+    return () => ref.off('value', on);
+  }, []);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('blocks');
+    const on = ref.on('value', (snap) => setBlocks(snap.val() || []));
+    return () => ref.off('value', on);
+  }, []);
+
+  const seesEveryone = !!currentMechanic && (admins.includes(currentMechanic) || roles[slugForMechanic(currentMechanic)] === 'safety');
+  useEffect(() => {
+    const base = firebase.database().ref('productionShiftRecords');
+    if (isLowData() && !currentMechanic) return undefined;
+    const ref = isLowData() ? lowDataPersonRef(base, 'employee', currentMechanic)
+      : (historyAll ? base : base.orderByKey().startAt(shiftFrom));
+    // Your own newest shifts always come too; all of them if banked hours apply to you.
+    const ownRef = (!isLowData() && !historyAll && currentMechanic && !seesEveryone)
+      ? (hasCappedShifts || wideShifts ? base.orderByChild('employee').equalTo(currentMechanic) : lowDataPersonRef(base, 'employee', currentMechanic)) : null;
+    let on = null;
+    let onOwn = null;
+    let main = null;
+    let own = null;
+    const publish = () => {
+      if (!main || (ownRef && !own)) return; // never replace the saved copy with only part of the list
+      const val = applyPendingWrites('productionShifts', Object.values({ ...own, ...main }));
+      setProductionShifts(val);
+      cacheSet('productionShifts', val);
+    };
+    (async () => {
+      await selfHealMigration('productionShifts', 'productionShiftRecords', 'production shifts');
+      on = ref.on('value', (snap) => { main = snap.val() || {}; publish(); });
+      if (ownRef) onOwn = ownRef.on('value', (snap) => { own = snap.val() || {}; publish(); });
+    })();
+    return () => { if (on) ref.off('value', on); if (onOwn) ownRef.off('value', onOwn); };
+  }, [currentMechanic, historyAll, seesEveryone, shiftFrom, hasCappedShifts, wideShifts]);
+
+  const [tickets, setTickets] = useState(null);
+  useEffect(() => {
+    const ref = firebase.database().ref('tickets');
+    const on = ref.on('value', (snap) => { const v = snap.val() || {}; TICKETS = v.ids || {}; setTickets(v); });
+    return () => ref.off('value', on);
+  }, []);
+  useEffect(() => {
+    if (!tickets || !tickets.last) return;
+    const need = daysNeedingTickets(timesheets, productionShifts);
+    if (!need.length) return;
+    firebase.database().ref('tickets').transaction((t) => {
+      if (!t) return t;
+      t.ids = t.ids || {};
+      need.forEach((k) => { if (!t.ids[k]) t.ids[k] = ++t.last; });
+      return t;
+    }, undefined, false);
+  }, [tickets, timesheets, productionShifts]);
+
+  useEffect(() => {
+    const ref = firebase.database().ref('productionTimesheetSettings');
+    const on = ref.on('value', (snap) => setProductionSettings(snap.val() || { billingEmail: '' }));
+    return () => ref.off('value', on);
+  }, []);
+
+  const persistMeta = async (nextMechanics, nextUnits) => {
+    setMechanics(nextMechanics);
+    setUnits(nextUnits);
+    cacheSet('mechanics', nextMechanics);
+    cacheSet('units', nextUnits);
+    await queueWrite('meta', { kind: 'setWhole', value: { mechanics: nextMechanics, units: nextUnits } });
+  };
+  // Saves are retried once automatically, and if it still fails, the person
+  // is told directly rather than the app silently pretending it worked.
+  const persistOrders = async (next) => {
+    const check = await safeToOverwrite('orders', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} orders loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      throw new Error('overwrite-blocked');
+    }
+    setOrders(next);
+    try {
+      await saveOrders(next);
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await saveOrders(next);
+      } catch (e2) {
+        alert("Couldn't save — check your signal and try again. This action was NOT recorded.");
+        throw e2;
+      }
+    }
+  };
+
+  // Per-record equivalents, same throw-on-failure behavior as above.
+  const saveOneOrder = async (order) => {
+    const next = orders.some((o) => o.id === order.id) ? orders.map((o) => (o.id === order.id ? order : o)) : [order, ...orders];
+    setOrders(next);
+    cacheSet('orders', next);
+    await queueWrite('orders', { kind: 'save', entry: order });
+  };
+  const patchOneOrder = async (orderId, patch) => {
+    const next = orders.map((o) => (o.id === orderId ? { ...o, ...patch } : o));
+    setOrders(next);
+    cacheSet('orders', next);
+    await queueWrite('orders', { kind: 'patch', entryId: orderId, patch });
+  };
+  const deleteOneOrder = async (orderId) => {
+    const next = orders.filter((o) => o.id !== orderId);
+    setOrders(next);
+    cacheSet('orders', next);
+    await queueWrite('orders', { kind: 'delete', entryId: orderId });
+  };
+  const bulkSaveOrders = async (ordersArray) => {
+    const byId = new Map(orders.map((o) => [o.id, o]));
+    ordersArray.forEach((o) => byId.set(o.id, o));
+    // New ones (not previously in the list) go to the front, matching how
+    // the callers of this already expected new orders to appear.
+    const newOnes = ordersArray.filter((o) => !orders.some((p) => p.id === o.id));
+    const updatedOnes = orders.map((o) => byId.get(o.id));
+    const next = [...newOnes, ...updatedOnes];
+    setOrders(next);
+    cacheSet('orders', next);
+    await queueWrite('orders', { kind: 'bulkSave', entries: ordersArray });
+  };
+  const persistTemplates = async (next) => {
+    setTemplates(next);
+    cacheSet('templates', next);
+    await queueWrite('templates', { kind: 'setWhole', value: next });
+  };
+
+  const persistCustomPdtStrings = async (next) => {
+    setCustomPdtStrings(next);
+    try {
+      await saveCustomPdtStrings(next);
+    } catch (e) {
+      alert("Couldn't save — check your signal and try again.");
+      throw e;
+    }
+  };
+
+  const persistCustomPdtJokes = async (next) => {
+    setCustomPdtJokes(next);
+    try {
+      await saveCustomPdtJokes(next);
+    } catch (e) {
+      alert("Couldn't save — check your signal and try again.");
+      throw e;
+    }
+  };
+
+  const persistPins = async (next) => {
+    setPins(next);
+    cacheSet('pins', next);
+    await queueWrite('pins', { kind: 'setWhole', value: next });
+  };
+
+  const requestLoginLink = async () => {
+    if (!lostAccessEmail.trim()) return;
+    setLostAccessSubmitting(true);
+    try {
+      await fetch(CLOUD_FUNCTION_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: APP_SECRET,
+          mode: 'requestLoginLink',
+          email: lostAccessEmail.trim(),
+        }),
+      });
+    } catch (e) {
+      // still show the same confirmation regardless — see backend comment
+    } finally {
+      setLostAccessSubmitting(false);
+      setLostAccessSubmitted(true);
+    }
+  };
+
+  const checkAndPromptEmail = async (name) => {
+    if (isCampIpad()) return;
+    // Same fresh-page-load risk seen elsewhere — local mechanicEmails state
+    // may not have finished syncing yet right after a fresh login, which
+    // would incorrectly show this prompt even when an email is already on
+    // file. A direct, current read avoids that.
+    try {
+      const snap = await firebase.database().ref('mechanicEmails/' + slugForMechanic(name)).once('value');
+      if (!snap.val()) setShowEmailPrompt(true);
+    } catch (e) {
+      // offline or similar — fall back to local state rather than not checking at all
+      if (!mechanicEmails[slugForMechanic(name)]) setShowEmailPrompt(true);
+    }
+  };
+
+  // Default is on — the person is asked once per device, and the prompt
+  // itself needs a real tap to satisfy Safari's requirement that
+  // Notification.requestPermission() only works inside a genuine gesture.
+  const checkAndPromptPush = (name) => {
+    if (isCampIpad()) return; // shared tablet — no personal notifications
+    if (!localStorage.getItem('pushAsked_' + name)) {
+      setShowPushPrompt(true);
+    }
+  };
+
+  // Generates a one-time invite link for a brand-new employee — this is
+  // now the only way a new account can be created, closing the open door
+  // where anyone with the app's address could sign themselves up.
+  const generateInvite = async (name, unit, requiredTrainingKeys) => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(24))).map((b) => b.toString(16).padStart(2, '0')).join('');
+    await firebase.database().ref('inviteTokens/' + token).set({
+      name: trimmed,
+      role: inviteRoleDraft,
+      unit: unit || null,
+      requiredTraining: (requiredTrainingKeys && requiredTrainingKeys.length) ? requiredTrainingKeys : null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000, // a week — plenty of time to actually send and use it
+    });
+    // New hire shows up in the training matrix right away, under the group for the unit on the invite.
+    try {
+      const already = trainingMatrix.some((x) => String(x.name || '').trim().toLowerCase() === trimmed.toLowerCase());
+      if (!already) {
+        const cat = trainingCategoryForUnitType(unit ? unitTypes[slugForUnit(unit)] : null);
+        await saveTrainingPerson({ name: trimmed, category: cat });
+      }
+    } catch (e) { /* the invite itself is what matters — the matrix entry can be added by hand */ }
+    return `https://certifiedjoes-art.github.io/Work-orders/?inviteToken=${token}`;
+  };
+
+  const handleMechanicTap = async (name) => {
+    if (mechanicTapInProgress) return; // avoid a double-tap firing this twice while the async check below is in flight
+    setMechanicTapInProgress(true);
+    setPinError('');
+    try {
+      const hasCred = !!localStorage.getItem('webauthn_cred_' + name);
+      // If this device already has a valid signed-in session for this exact
+      // person, we can skip straight through — Firebase restores this from
+      // its local cache without needing a network round-trip, which is what
+      // makes this work offline. This applies whether or not they have
+      // biometric set up; biometric is an extra unlock step on top of it,
+      // not a requirement for it.
+      let sessionUser = firebaseUser;
+      if (sessionUser === undefined) {
+        sessionUser = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(firebase.auth().currentUser || null), 4000);
+          const unsub = firebase.auth().onAuthStateChanged((u) => {
+            clearTimeout(timer);
+            unsub();
+            resolve(u);
+          });
+        });
+      }
+      const sessionAlreadyValid = !isCampIpad() && sessionUser && sessionUser.email === emailForMechanic(name);
+
+      if (sessionAlreadyValid) {
+        // Biometric only ever unlocks a session that's already real and
+        // signed-in on this device — it can't establish a brand new one (that
+        // needs the actual PIN). So only ask for it when it can actually do
+        // something; otherwise the person sees a Face ID prompt that then
+        // dead-ends into the PIN screen anyway, which is just confusing.
+        if (hasCred) {
+          const ok = await verifyBiometric(name);
+          if (ok) {
+            localStorage.setItem('deviceMechanic', name);
+            addDeviceUser(name);
+            setCurrentMechanic(name);
+            setScreen(await freshLandingScreenFor(name));
+            checkAndPromptEmail(name);
+            checkAndPromptPush(name);
+            return;
+          }
+          // Biometric failed/cancelled — e.g. a laptop with no fingerprint
+          // reader offering "use a QR code or security key" instead, which
+          // the person can't actually complete. Fall through to PIN entry
+          // below rather than leaving them stuck with no way in — this is
+          // safe here specifically because the session is already known
+          // valid, so PIN verification will go through its offline backstop.
+        } else {
+          localStorage.setItem('deviceMechanic', name);
+          addDeviceUser(name);
+          setCurrentMechanic(name);
+          setScreen(await freshLandingScreenFor(name));
+          checkAndPromptEmail(name);
+          checkAndPromptPush(name);
+          return;
+        }
+      }
+      setPinInput('');
+      if (authMigrated[name]) {
+        setPinModal({ mode: 'verify', mechanic: name });
+      } else {
+        setPinModal({ mode: 'setup', mechanic: name, stage: 'first', firstEntry: '' });
+      }
+    } finally {
+      setMechanicTapInProgress(false);
+    }
+  };
+
+  const submitPin = async () => {
+    if (!pinModal || pinInput.length !== 6) return;
+    if (pinModal.mode === 'verify') {
+      // Same cached-session backstop as handleMechanicTap — if this device
+      // is already validly signed in as this exact person (which Firebase
+      // can confirm from its local cache, no network needed), just let them
+      // through instead of attempting a fresh network sign-in. This matters
+      // whenever the PIN screen was already open before going offline, not
+      // just the moment someone taps their name.
+      const cachedUser = firebase.auth().currentUser;
+      if (cachedUser && cachedUser.email === emailForMechanic(pinModal.mechanic)) {
+        const mechanic = pinModal.mechanic;
+        localStorage.setItem('deviceMechanic', mechanic);
+        addDeviceUser(mechanic);
+        setPinModal(null);
+        setPinInput('');
+        setPinError('');
+        setCurrentMechanic(mechanic);
+        setScreen(await freshLandingScreenFor(mechanic));
+        checkAndPromptEmail(mechanic);
+        checkAndPromptPush(mechanic);
+        return;
+      }
+      try {
+        await firebase.auth().signInWithEmailAndPassword(emailForMechanic(pinModal.mechanic), pinInput);
+        const mechanic = pinModal.mechanic;
+        localStorage.setItem('deviceMechanic', mechanic);
+        addDeviceUser(mechanic);
+        setPinModal(null);
+        setPinInput('');
+        setPinError('');
+        setCurrentMechanic(mechanic);
+        setScreen(await freshLandingScreenFor(mechanic));
+        maybeOfferBiometric(mechanic);
+        checkAndPromptEmail(mechanic);
+        checkAndPromptPush(mechanic);
+      } catch (e) {
+        if (e && (e.code === 'auth/network-request-failed' || !navigator.onLine)) {
+          setPinError("Can't verify — you're offline, and this device isn't currently signed in as you. Signing in for the first time (or after logging out) needs a connection. Try again once you have signal.");
+        } else {
+          setPinError(t('wrongPin') + (e && e.code ? ' [' + e.code + ']' : ''));
+        }
+        setPinInput('');
+      }
+    } else if (pinModal.mode === 'setup') {
+      if (pinModal.stage === 'first') {
+        setPinModal({ ...pinModal, stage: 'confirm', firstEntry: pinInput });
+        setPinInput('');
+      } else {
+        if (pinInput === pinModal.firstEntry) {
+          const mechanic = pinModal.mechanic;
+          const email = emailForMechanic(mechanic);
+          const alreadyMigrated = authMigrated[mechanic];
+          try {
+            const signedInAsThem = firebase.auth().currentUser && firebase.auth().currentUser.email === email;
+            if (alreadyMigrated && signedInAsThem) {
+              // Changing an existing PIN while signed in as this person.
+              await firebase.auth().currentUser.updatePassword(pinInput);
+            } else {
+              // New login — or the "already set up" flag is stale (login was deleted/reset).
+              // Try to create it; if it truly exists, the catch below sends them to enter their PIN.
+              const cred = await firebase.auth().createUserWithEmailAndPassword(email, pinInput);
+              await firebase.database().ref('users/' + cred.user.uid).set({ name: mechanic, isAdmin: admins.includes(mechanic) });
+              const nextMigrated = { ...authMigrated, [mechanic]: true };
+              setAuthMigrated(nextMigrated);
+              await saveAuthMigrated(nextMigrated);
+            }
+          } catch (e) {
+            if (e.code === 'auth/email-already-in-use' || e.code === 'needs-reauth') {
+              // This person already has a login (the app just hadn't finished loading that
+              // when the PIN screen opened). Don't leave them stuck on "create a PIN" —
+              // switch to entering the PIN they already have.
+              setPinModal({ mode: 'verify', mechanic: pinModal.mechanic });
+              setPinInput('');
+              setPinError('You already have a PIN on this account — enter it to sign in. [' + (e.code === 'needs-reauth' ? 'flag: authMigrated still set' : 'login exists in Firebase Authentication') + ']');
+              return;
+            }
+            setPinError('Could not save your PIN. Check your connection and try again.');
+            setPinModal({ ...pinModal, stage: 'first', firstEntry: '' });
+            setPinInput('');
+            return;
+          }
+          const isNewMechanic = !mechanics.includes(mechanic);
+          setPinModal(null);
+          setPinInput('');
+          setPinError('');
+          if (isNewMechanic) {
+            await persistMeta([...mechanics, mechanic], units);
+          }
+          // If this is a fresh invite, unit was JUST written to Firebase
+          // above — jobTypeFor() would still read the old (stale) local
+          // state for a moment, since the listener hasn't caught up yet.
+          // Compute the effective job type from the unit we just decided,
+          // directly, instead of relying on possibly-stale state.
+          let effectiveJobType = jobTypeFor(mechanic);
+          if (inviteTokenState && inviteTokenState !== 'invalid' && inviteTokenState.name === mechanic) {
+            if (inviteTokenState.role) await setRoleFor(mechanic, inviteTokenState.role);
+            if (inviteTokenState.unit) {
+              await setAssignedUnit(mechanic, inviteTokenState.unit);
+              effectiveJobType = jobTypeForUnit(inviteTokenState.unit, unitTypes);
+            }
+            if (inviteTokenState.requiredTraining && inviteTokenState.requiredTraining.length) {
+              await setRequiredTraining(mechanic, inviteTokenState.requiredTraining);
+              // Show the courses right away, without waiting for the listener
+              // (which may not have caught up yet on a brand-new login).
+              setRequiredTrainingState((prev) => ({ ...prev, [slugForMechanic(mechanic)]: inviteTokenState.requiredTraining }));
+            }
+            firebase.database().ref('inviteTokens/' + inviteTokenState.token).remove().catch(() => {});
+            setInviteTokenState(null);
+          } else if (alreadyMigrated) {
+            // An existing person setting/resetting their PIN — not a fresh
+            // invite. On a brand new page load (e.g. clicking a reset-PIN
+            // link), the ambient unitAssignments/unitTypes state may not have
+            // finished syncing from Firebase yet, which would silently
+            // default them to 'mechanic'. Read their real assignment
+            // directly to be sure, rather than trusting whatever's already
+            // loaded locally at this exact moment.
+            try {
+              const slug = slugForMechanic(mechanic);
+              const [assignSnap, typesSnap] = await withTimeout(Promise.all([
+                firebase.database().ref('unitAssignments/' + slug).once('value'),
+                firebase.database().ref('unitTypes').once('value'),
+              ]), 4000);
+              const realUnit = assignSnap.val() || '';
+              const realUnitTypes = typesSnap.val() || {};
+              effectiveJobType = jobTypeForUnit(realUnit, realUnitTypes);
+            } catch (e) {
+              // network hiccup — fall back to whatever's already loaded locally
+            }
+          }
+          localStorage.setItem('deviceMechanic', mechanic);
+          addDeviceUser(mechanic);
+          setCurrentMechanic(mechanic);
+          setScreen(usesShiftScreen(effectiveJobType) ? 'shift' : 'dashboard');
+          maybeOfferBiometric(mechanic);
+          checkAndPromptEmail(mechanic);
+        checkAndPromptPush(mechanic);
+        } else {
+          setPinError(t('pinMismatch'));
+          setPinModal({ ...pinModal, stage: 'first', firstEntry: '' });
+          setPinInput('');
+        }
+      }
+    }
+  };
+
+  const cancelPinModal = () => {
+    setPinModal(null);
+    setPinInput('');
+    setPinError('');
+  };
+
+  const forgotPin = () => {
+    // Real accounts can't be self-service reset from here anymore — that needs
+    // an admin to clear it from the Firebase console and the Team screen.
+    setPinError('Forgotten your PIN? Ask an admin to reset your login for you — they can do this from the Team screen.');
+  };
+
+  const clearAuthMigration = async (name) => {
+    const next = { ...authMigrated };
+    delete next[name];
+    setAuthMigrated(next);
+    await saveAuthMigrated(next);
+    localStorage.removeItem('webauthn_cred_' + name);
+  };
+
+  const startChangePin = () => {
+    setPinError('');
+    setPinInput('');
+    setPinModal({ mode: 'setup', mechanic: currentMechanic, stage: 'first', firstEntry: '' });
+  };
+
+  const maybeOfferBiometric = async (name) => {
+    if (localStorage.getItem('webauthn_cred_' + name)) return;
+    const avail = await webauthnAvailable().catch(() => false);
+    if (avail) setOfferBiometric(name);
+  };
+
+  const toggleBiometric = async () => {
+    const key = 'webauthn_cred_' + currentMechanic;
+    if (localStorage.getItem(key)) {
+      localStorage.removeItem(key);
+      setBioMsg('Face ID / Touch ID turned off on this device.');
+    } else {
+      try {
+        await registerBiometric(currentMechanic);
+        setBioMsg('Face ID / Touch ID enabled on this device.');
+      } catch (e) {
+        setBioMsg('Could not set that up on this device.');
+      }
+    }
+    setTimeout(() => setBioMsg(''), 4000);
+  };
+
+  // Translates a checklist's name and every item into the other of
+  // {en, es} at save time (Plautdietsch has no automatic translation
+  // available — see buildLocalizedField for the same note).
+  const [migratingTranslations, setMigratingTranslations] = useState(false);
+
+  // One-time catch-up for anything created before auto-translation existed —
+  // checklist templates, attached checklists, and work order descriptions
+  // that are still plain strings with no translation data at all. Assumes
+  // that older content was written in English, since that's all the app
+  // supported at the time. Always re-processes everything rather than
+  // trying to detect what's "already done" — safe and cheap to repeat,
+  // and avoids leaving partially-failed items stuck unfixable.
+  const translateAllExistingContent = async () => {
+    setMigratingTranslations(true);
+    let successCount = 0;
+    let failCount = 0;
+    try {
+      const updatedTemplates = await Promise.all(templates.map(async (tpl) => {
+        const result = await translateChecklistContent(tpl.name, tpl.items, tpl.nameOrigLang || 'en');
+        if (result.nameTranslations && Object.keys(result.nameTranslations).length > 0) successCount++;
+        else failCount++;
+        return { ...tpl, ...result };
+      }));
+      await persistTemplates(updatedTemplates);
+
+      const updatedOrders = await Promise.all(orders.map(async (o) => {
+        let next = o;
+        // Always reprocess, whether description is still a plain string
+        // (never touched) or already an object with empty/broken
+        // translations (created while the backend was still broken) —
+        // pull out the original text either way and retranslate.
+        const origText = typeof o.description === 'string' ? o.description : (o.description ? o.description.text : '');
+        if (origText && origText.trim()) {
+          const field = await buildLocalizedField(origText, 'en');
+          if (field.translations && Object.keys(field.translations).length > 0) successCount++;
+          else failCount++;
+          next = { ...next, description: field };
+        }
+        const existingChecklists = getChecklists(o);
+        if (existingChecklists.length > 0) {
+          const updatedChecklists = await Promise.all(existingChecklists.map(async (c) => {
+            const result = await translateChecklistContent(c.templateName, c.items.map((i) => i.text), c.nameOrigLang || 'en');
+            if (result.nameTranslations && Object.keys(result.nameTranslations).length > 0) successCount++;
+            else failCount++;
+            return { ...c, ...result };
+          }));
+          next = { ...next, checklists: updatedChecklists, checklist: null };
+        }
+        return next;
+      }));
+      await bulkSaveOrders(updatedOrders);
+      alert(`Done — ${successCount} translated successfully${failCount > 0 ? `, ${failCount} failed (check your connection and try again for those)` : ''}.`);
+    } catch (err) {
+      alert('Something went wrong: ' + err.message);
+    } finally {
+      setMigratingTranslations(false);
+    }
+  };
+
+  // Translates a checklist's name and every item into the other of
+  // {en, es} at save time (Plautdietsch has no automatic translation
+  // available — see buildLocalizedField for the same note). Item
+  // translations are stored by POSITION (an array matching `items`), not
+  // by the item's own text — some items contain a "/" (like "Check/top up
+  // a/c"), which Firebase flatly refuses as an object key.
+  const translateChecklistContent = async (name, items, currentLang) => {
+    if (currentLang !== 'en' && currentLang !== 'es') {
+      return { nameOrigLang: currentLang, nameTranslations: {}, itemTranslations: [] };
+    }
+    const other = currentLang === 'en' ? 'es' : 'en';
+    const [nameTranslated, itemTranslatedList] = await Promise.all([
+      translateText(name, other),
+      Promise.all(items.map((it) => translateText(it, other))),
+    ]);
+    const itemTranslations = items.map((it, i) => (itemTranslatedList[i] ? { [other]: itemTranslatedList[i] } : null));
+    return {
+      nameOrigLang: currentLang,
+      nameTranslations: nameTranslated ? { [other]: nameTranslated } : {},
+      itemTranslations,
+    };
+  };
+
+  const addTemplate = async (name, itemsText) => {
+    const trimmedName = name.trim();
+    const items = itemsText.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!trimmedName || items.length === 0) return;
+    const { nameOrigLang, nameTranslations, itemTranslations } = await translateChecklistContent(trimmedName, items, lang);
+    const newTpl = { id: uid(), name: trimmedName, items, nameOrigLang, nameTranslations, itemTranslations };
+    await persistTemplates([...templates, newTpl]);
+    setShowNewTemplate(false);
+  };
+
+  const deleteTemplate = async (id) => {
+    await persistTemplates(templates.filter((t) => t.id !== id));
+    setConfirmDeleteTemplate(null);
+  };
+
+  const updateTemplate = async (id, name, itemsText) => {
+    const trimmedName = name.trim();
+    const items = itemsText.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!trimmedName || items.length === 0) return;
+    const { nameOrigLang, nameTranslations, itemTranslations } = await translateChecklistContent(trimmedName, items, lang);
+    const next = templates.map((t) => (t.id === id ? { ...t, name: trimmedName, items, nameOrigLang, nameTranslations, itemTranslations } : t));
+    await persistTemplates(next);
+    setEditingTemplateId(null);
+  };
+
+  // Adds (or fixes) just the Plautdietsch wording for a template's name and
+  // items, without touching the original text or the English/Spanish
+  // translations already there — since Plautdietsch can't be auto-translated,
+  // this is the manual path for filling it in.
+  const updateTemplatePdt = async (templateId, namePdt, itemPdtList) => {
+    const next = templates.map((tpl) => {
+      if (tpl.id !== templateId) return tpl;
+      const nameTranslations = { ...(tpl.nameTranslations || {}) };
+      if (namePdt.trim()) nameTranslations.pdt = namePdt.trim(); else delete nameTranslations.pdt;
+      const itemTranslations = (tpl.items || []).map((_, i) => {
+        const existing = { ...((tpl.itemTranslations && tpl.itemTranslations[i]) || {}) };
+        const val = itemPdtList[i];
+        if (val && val.trim()) existing.pdt = val.trim(); else delete existing.pdt;
+        return Object.keys(existing).length > 0 ? existing : null;
+      });
+      return { ...tpl, nameTranslations, itemTranslations };
+    });
+    await persistTemplates(next);
+  };
+
+  const updateChecklistPdt = async (orderId, checklistId, namePdt, itemPdtList) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const nextChecklists = getChecklists(order).map((c) => {
+      if (c.id !== checklistId) return c;
+      const nameTranslations = { ...(c.nameTranslations || {}) };
+      if (namePdt.trim()) nameTranslations.pdt = namePdt.trim(); else delete nameTranslations.pdt;
+      const itemTranslations = (c.items || []).map((_, i) => {
+        const existing = { ...((c.itemTranslations && c.itemTranslations[i]) || {}) };
+        const val = itemPdtList[i];
+        if (val && val.trim()) existing.pdt = val.trim(); else delete existing.pdt;
+        return Object.keys(existing).length > 0 ? existing : null;
+      });
+      return { ...c, nameTranslations, itemTranslations };
+    });
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+  };
+
+  // A work order can hold several checklists at once (e.g. the standard
+  // summer checklist plus an off-season repair checklist). Older orders
+  // saved before this existed have a single `checklist` field instead of
+  // a `checklists` array — this helper reads either shape transparently.
+  const getChecklists = (order) => {
+    if (order.checklists) return order.checklists;
+    if (order.checklist) return [{ id: 'legacy', ...order.checklist }];
+    return [];
+  };
+
+  // Who's "worked on" a job is now tracked automatically (see
+  // withWorkedOnBy above) rather than manually assigned. Older orders from
+  // before that existed still have the old assignedMechanics/assignedMechanic
+  // fields — this reads whichever shape an order happens to have.
+  const getAssignedMechanics = (order) => {
+    if (order.workedOnBy) return order.workedOnBy;
+    if (order.assignedMechanics) return order.assignedMechanics;
+    if (order.assignedMechanic) return [order.assignedMechanic];
+    return [];
+  };
+
+  const attachChecklist = async (orderId, templateId) => {
+    const template = templates.find((t) => t.id === templateId);
+    if (!template) return;
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const checklist = {
+      id: uid(),
+      templateId: template.id,
+      templateName: template.name,
+      nameOrigLang: template.nameOrigLang,
+      nameTranslations: template.nameTranslations,
+      itemTranslations: template.itemTranslations,
+      items: template.items.map((text) => ({ id: uid(), text, checked: false, checkedBy: null, checkedAt: null, note: '', noteAudioUrl: null })),
+    };
+    const nextChecklists = [...getChecklists(order), checklist];
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+    setAttachTemplateId('');
+  };
+
+  const detachChecklist = async (orderId, checklistId) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const nextChecklists = getChecklists(order).filter((c) => c.id !== checklistId);
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+  };
+
+  const createAdHocChecklist = async (orderId, name, itemsText, saveAsTemplate) => {
+    const trimmedName = name.trim();
+    const items = itemsText.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!trimmedName || items.length === 0) return;
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const { nameOrigLang, nameTranslations, itemTranslations } = await translateChecklistContent(trimmedName, items, lang);
+    const checklist = {
+      id: uid(),
+      templateId: null,
+      templateName: trimmedName,
+      nameOrigLang,
+      nameTranslations,
+      itemTranslations,
+      items: items.map((text) => ({ id: uid(), text, checked: false, checkedBy: null, checkedAt: null, note: '', noteAudioUrl: null })),
+    };
+    const nextChecklists = [...getChecklists(order), checklist];
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+    if (saveAsTemplate) {
+      await persistTemplates([...templates, { id: uid(), name: trimmedName, items, nameOrigLang, nameTranslations, itemTranslations }]);
+    }
+  };
+
+  const toggleChecklistItem = async (orderId, checklistId, itemId) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const nextChecklists = getChecklists(order).map((c) => {
+      if (c.id !== checklistId) return c;
+      const items = c.items.map((it) => {
+        if (it.id !== itemId) return it;
+        const nowChecked = !it.checked;
+        return {
+          ...it,
+          checked: nowChecked,
+          checkedBy: nowChecked ? currentMechanic : null,
+          checkedAt: nowChecked ? new Date().toISOString() : null,
+        };
+      });
+      return { ...c, items };
+    });
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+  };
+
+  const setChecklistItemNote = async (orderId, checklistId, itemId, note) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const nextChecklists = getChecklists(order).map((c) => {
+      if (c.id !== checklistId) return c;
+      const items = c.items.map((it) => (it.id === itemId ? { ...it, note } : it));
+      return { ...c, items };
+    });
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+  };
+
+  const setChecklistItemVoiceNote = async (orderId, checklistId, itemId, url) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const nextChecklists = getChecklists(order).map((c) => {
+      if (c.id !== checklistId) return c;
+      const items = c.items.map((it) => (it.id === itemId ? { ...it, noteAudioUrl: url } : it));
+      return { ...c, items };
+    });
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+  };
+
+  const uploadChecklistItemVoiceNote = async (orderId, checklistId, itemId, blob) => {
+    const storageRef = firebase.storage().ref(`checklistVoiceNotes/${orderId}-${checklistId}-${itemId}-${Date.now()}.webm`);
+    await storageRef.put(blob);
+    const url = await storageRef.getDownloadURL();
+    await setChecklistItemVoiceNote(orderId, checklistId, itemId, url);
+  };
+
+  const updateOrderChecklist = async (orderId, checklistId, name, itemsText) => {
+    const trimmedName = name.trim();
+    const lines = itemsText.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!trimmedName || lines.length === 0) return;
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    const existing = getChecklists(order).find((c) => c.id === checklistId);
+    const existingByText = {};
+    (existing ? existing.items : []).forEach((it) => { existingByText[it.text] = it; });
+    // Keep the checked state for any item whose text didn't change; new/edited
+    // lines start fresh so a corrected item doesn't stay marked done by mistake.
+    const items = lines.map((text) => existingByText[text] || { id: uid(), text, checked: false, checkedBy: null, checkedAt: null, note: '', noteAudioUrl: null });
+    const { nameOrigLang, nameTranslations, itemTranslations } = await translateChecklistContent(trimmedName, lines, lang);
+    const nextChecklists = getChecklists(order).map((c) =>
+      c.id === checklistId ? { ...c, templateName: trimmedName, items, nameOrigLang, nameTranslations, itemTranslations } : c
+    );
+    await updateOrder(orderId, { checklists: nextChecklists, checklist: null });
+    setEditingOrderChecklistId(null);
+  };
+
+  const addMechanic = () => {
+    const name = newMechanicName.trim();
+    if (!name || mechanics.includes(name)) return;
+    setNewMechanicName('');
+    setPinError('');
+    setPinInput('');
+    // New mechanics set up a PIN before their name is added to the board —
+    // persistMeta happens once PIN setup completes, in submitPin().
+    setPinModal({ mode: 'setup', mechanic: name, stage: 'first', firstEntry: '' });
+  };
+
+  const isAdmin = admins.includes(currentMechanic);
+
+  // ---- Unified Shift screen helpers ----
+  // Role (employee/foreman/admin) — falls back to the existing /admins array
+  // for anyone who predates this system, so nobody's access silently changes.
+  const roleFor = (name) => {
+    if (viewAsExample && name === EXAMPLE_VIEW_NAME) return viewAsExample.role;
+    const slug = slugForMechanic(name);
+    if (roles[slug]) return roles[slug];
+    if (admins.includes(name)) return 'admin';
+    return 'employee';
+  };
+  const isForeman = !!currentMechanic && roleFor(currentMechanic) === 'foreman';
+  const hasBoardAccess = (name) => admins.includes(name) || roleFor(name) === 'safety'
+    || (boardAccess._on ? boardAccess[slugForMechanic(name)] === true : (roleFor(name) !== 'foreman' && boardByDefault(name)));
+  // Who gets the board today, used to pre-tick the list the first time.
+  const boardByDefault = (name) => admins.includes(name) || jobTypeFor(name) === 'mechanic' || altListFor(name).includes('__mechanic__');
+  const boardSaveFailed = () => alert("That didn't save. Check your signal and try again.");
+  const isSafety = !!currentMechanic && roleFor(currentMechanic) === 'safety';
+  // ---- Diagnostics "View as": open the app exactly as another employee sees it, read-only ----
+  const viewAsSavedRef = useRef(null);
+  const startViewAs = async (name) => {
+    if (currentMechanic !== DIAGNOSTICS_OWNER || !name || name === currentMechanic || window.__viewAs) return;
+    viewAsSavedRef.current = { owner: currentMechanic, todaysJobChoice };
+    window.__viewAs = name;          // turn the write-blocking guard on before anything else changes
+    window.__viewAsBar.show(name);
+    setTodaysJobChoice(null);
+    setCurrentMechanic(name);
+    setScreen(await freshLandingScreenFor(name));
+  };
+  // A made-up employee with no records, in whatever job is picked: shows the blank layout of that job.
+  const startViewAsExample = (opt) => {
+    if (currentMechanic !== DIAGNOSTICS_OWNER || !opt || window.__viewAs) return;
+    viewAsSavedRef.current = { owner: currentMechanic, todaysJobChoice };
+    window.__viewAs = EXAMPLE_VIEW_NAME;
+    window.__viewAsBar.show('a blank example: ' + opt.label);
+    setViewAsExample({ unit: opt.unit, role: opt.role });
+    setTodaysJobChoice(null);
+    setCurrentMechanic(EXAMPLE_VIEW_NAME);
+    setScreen(usesShiftScreen(jobTypeForUnit(opt.unit, unitTypes)) ? 'shift' : 'dashboard');
+  };
+  const exitViewAs = () => {
+    const saved = viewAsSavedRef.current;
+    if (!saved) return;
+    setViewAsExample(null);
+    viewAsSavedRef.current = null;
+    window.__viewAs = null;          // guard off first, so the owner's own session is restored normally
+    window.__viewAsBar.hide();
+    setTodaysJobChoice(saved.todaysJobChoice);
+    setCurrentMechanic(saved.owner);
+    setScreen('diagnostics');
+  };
+  useEffect(() => {
+    window.__exitViewAs = exitViewAs;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  const setRoleFor = async (name, role) => {
+    await firebase.database().ref('roles/' + slugForMechanic(name)).set(role);
+    // /admins is the actual access-control source of truth everywhere else
+    // in the app (isAdmin, "Admins only" screens) — it must stay in sync in
+    // BOTH directions, or demoting someone here would silently fail to
+    // actually revoke their access.
+    if (role === 'admin' && !admins.includes(name)) {
+      await saveAdmins([...admins, name]);
+    } else if (role !== 'admin' && admins.includes(name)) {
+      await saveAdmins(admins.filter((a) => a !== name));
+    }
+  };
+  // Job type decides which Shift layout someone gets. Defaults to 'mechanic'
+  // for anyone unassigned — that covers your whole existing crew automatically.
+  // Whichever unit someone's assigned to — a service truck or a production
+  // machine. Defaults to empty (no unit), NOT the first truck on the list —
+  // a mechanic with nothing assigned should show as unassigned, not get
+  // silently tagged with someone else's truck.
+  const assignedUnitFor = (name) => (viewAsExample && name === EXAMPLE_VIEW_NAME ? viewAsExample.unit : (unitAssignments[slugForMechanic(name)] || ''));
+  const setAssignedUnit = async (name, unit) => {
+    await firebase.database().ref('unitAssignments/' + slugForMechanic(name)).set(unit).catch(() => alert("Couldn't save that assignment — check your signal and try again."));
+  };
+  // Training required before someone gets into the app — set once at
+  // invite time (see the invite form's checklist) and copied onto their
+  // own record when they finish PIN setup (see the invite-consumption
+  // block). Completion itself isn't stored here — it's computed live by
+  // checking trainingRecords (quiz courses) or videoWatched (noQuiz
+  // courses) against this list, so nothing gets out of sync if a course
+  // is retaken.
+  const setRequiredTraining = async (name, courseKeys) => {
+    const slug = slugForMechanic(name);
+    const ref = firebase.database().ref('requiredTraining/' + slug);
+    await (courseKeys && courseKeys.length ? ref.set(courseKeys) : ref.remove()).catch(() => alert("Couldn't save required training — check your signal and try again."));
+  };
+  // Training assigned to someone already on the app (admin/safety, from
+  // the Employees panel) — same course list shape as requiredTraining,
+  // but never blocks access; it's just a reminder that follows them
+  // around (see the Safety page banner) until each item is done.
+  // Admin/safety "skip for now": lifts a course out of the blocking
+  // required list (so the person gets into the app) and moves it onto
+  // their assigned list, so the Safety-page reminder and Training Matrix
+  // still show it as outstanding.
+  const skipRequiredTraining = async (name, courseKey) => {
+    const slug = slugForMechanic(name);
+    const req = (requiredTraining[slug] || []).filter((k) => k !== courseKey);
+    const asg = assignedTraining[slug] || [];
+    const nextAsg = asg.includes(courseKey) ? asg : [...asg, courseKey];
+    const db = firebase.database();
+    try {
+      await (req.length ? db.ref('requiredTraining/' + slug).set(req) : db.ref('requiredTraining/' + slug).remove());
+      await db.ref('assignedTraining/' + slug).set(nextAsg);
+    } catch (e) {
+      alert("Couldn't skip that course — check your signal and try again.");
+    }
+  };
+  const toggleAssignedTraining = async (name, courseKey) => {
+    const slug = slugForMechanic(name);
+    const current = assignedTraining[slug] || [];
+    const next = current.includes(courseKey) ? current.filter((k) => k !== courseKey) : [...current, courseKey];
+    const ref = firebase.database().ref('assignedTraining/' + slug);
+    await (next.length ? ref.set(next) : ref.remove()).catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  // Toggles a driver in/out of a vehicle's assigned-drivers list — a
+  // plain lookup of "who normally drives this," nothing more. No link to
+  // timesheets, production, or who's actually clocked in right now.
+  const toggleVehicleDriver = async (unit, driverName) => {
+    const slug = slugForUnit(unit);
+    const current = vehicleDriverAssignments[slug] || [];
+    const next = current.includes(driverName) ? current.filter((n) => n !== driverName) : [...current, driverName];
+    const ref = firebase.database().ref('vehicleDriverAssignments/' + slug);
+    await (next.length ? ref.set(next) : ref.remove()).catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  // Manual set from Unit Numbers, and also called automatically whenever
+  // an oilChangeDue order for this unit gets closed (see updateOrder) —
+  // both paths land here so there's one place that writes this value.
+  // Equipment with no Samsara hours (genset): just the date of the last oil change.
+  const setOilChangeDate = async (unit, dateStr) => {
+    if (!dateStr) return;
+    await saveOilChangeDate(slugForUnit(unit), dateStr).catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  // Genset / light tower oil change: date, optional hours (record only), and the time-based
+  // reminder switch + days, all saved together from the one editor.
+  const setManualOilChange = async (unit, { date, hours, remindOn, days }) => {
+    if (!date) return;
+    const slug = slugForUnit(unit);
+    const fail = () => alert("Couldn't save that — check your signal and try again.");
+    await saveOilChangeDate(slug, date).catch(fail);
+    const h = parseFloat(hours);
+    if (!isNaN(h)) await saveOilManualHours(slug, h).catch(fail);
+    const d = parseInt(days, 10);
+    await saveOilReminder(slug, remindOn ? { on: true, days: d > 0 ? d : DEFAULT_OIL_REMINDER_DAYS } : null).catch(fail);
+  };
+  const setOilReminderOnly = async (unit, remindOn, days) => {
+    const d = parseInt(days, 10);
+    await saveOilReminder(slugForUnit(unit), remindOn ? { on: true, days: d > 0 ? d : DEFAULT_OIL_REMINDER_DAYS } : null)
+      .catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  const setOilChangeBaseline = async (unit, hours) => {
+    const slug = slugForUnit(unit);
+    const val = parseFloat(hours);
+    if (isNaN(val)) return;
+    await firebase.database().ref('oilChangeBaselines/' + slug).set(val).catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  // Mutes/unmutes the low-voltage banner for one unit — for units with a
+  // physical battery master switch, where a low/zero reading just means
+  // it's parked and switched off, not an actual charging problem.
+  const toggleVoltageMonitoring = async (unit) => {
+    const slug = slugForUnit(unit);
+    const ref = firebase.database().ref('voltageMonitoringDisabled/' + slug);
+    await (voltageMonitoringDisabled[slug] ? ref.remove() : ref.set(true)).catch(() => alert("Couldn't save that — check your signal and try again."));
+  };
+  // Marks a watch-only (noQuiz) job-hazard course — or a self-reported
+  // external course like Woodlands Training — as done for the CURRENT
+  // mechanic. Quiz courses (WHMIS/TDG) don't need this, they already
+  // get a trainingRecords entry from submitTrainingQuiz.
+  const markVideoWatched = async (courseKey) => {
+    const slug = slugForMechanic(currentMechanic);
+    await firebase.database().ref(`videoWatched/${slug}/${courseKey}`).set(Date.now()).catch(() => {});
+  };
+  // Whether `mechanic` has finished `courseKey` — passed for a quiz
+  // course, watched for a noQuiz one, self-reported for an external
+  // course like Woodlands Training (see EXTERNAL_TRAINING_COURSES). An
+  // unknown courseKey (renamed or removed) is treated as complete so it
+  // can never permanently block someone's access.
+  const isTrainingCourseComplete = (courseKey, mechanic) => {
+    const course = TRAINING_COURSES[courseKey];
+    const slug = slugForMechanic(mechanic);
+    if (!course) {
+      if (EXTERNAL_TRAINING_COURSES[courseKey]) return !!(videoWatched[slug] && videoWatched[slug][courseKey]);
+      return true;
+    }
+    if (course.noQuiz) return !!(videoWatched[slug] && videoWatched[slug][courseKey]);
+    return trainingRecords.some((r) => r.courseKey === courseKey && r.mechanic === mechanic && r.passed);
+  };
+  const pendingRequiredTrainingFor = (mechanic) => {
+    if (!mechanic) return [];
+    const list = requiredTraining[slugForMechanic(mechanic)] || [];
+    return list.filter((ck) => !isTrainingCourseComplete(ck, mechanic));
+  };
+  const pendingAssignedTrainingFor = (mechanic) => {
+    if (!mechanic) return [];
+    const list = assignedTraining[slugForMechanic(mechanic)] || [];
+    return list.filter((ck) => !isTrainingCourseComplete(ck, mechanic));
+  };
+  // One row for a required/assigned training item — shared by the
+  // blocking onboarding gate and the non-blocking Safety-page reminder
+  // banner, so both look and behave identically. A TRAINING_COURSES
+  // entry drops the person straight into that course's real video/quiz
+  // player; an EXTERNAL_TRAINING_COURSES entry (Woodlands Training)
+  // instead opens the outside course in a new tab and offers a
+  // self-report "Mark Complete" button, since there's nothing in-app to
+  // track its progress.
+  // Receipt photo goes to Storage first (needs signal), then the record.
+  const submitReceipt = async ({ photo, amount, note, date }) => {
+    if (savingReceipt) return false;
+    setSavingReceipt(true);
+    let step = 'photo upload';
+    try {
+      const id = uid();
+      // mapImages/ is the Storage folder already confirmed to accept uploads.
+      const storageRef = firebase.storage().ref(`mapImages/receipt-${id}.jpg`);
+      await storageRef.putString(photo, 'data_url');
+      const photoUrl = await storageRef.getDownloadURL();
+      step = 'saving the receipt details';
+      await firebase.database().ref('receipts/' + id).set(stripUndefined({
+        id, employee: currentMechanic, date: date || todayStr(), amount: amount || '', note: note || '', photoUrl, createdAt: Date.now(),
+      }));
+      return true;
+    } catch (e) {
+      alert(`Couldn't send the receipt (problem with ${step}: ${(e && (e.code || e.message)) || 'unknown'}). Keep the paper receipt and tell Joe.`);
+      return false;
+    } finally {
+      setSavingReceipt(false);
+    }
+  };
+  const woodlandsUrl = woodlandsUrlSetting || EXTERNAL_SAFETY_LINKS['Woodlands Training'].url;
+  const externalCourseUrl = (key) => (key === 'woodlandsTraining' ? woodlandsUrl : (EXTERNAL_TRAINING_COURSES[key] || {}).url);
+  const saveWoodlandsUrl = async (raw) => {
+    const url = (raw || '').trim();
+    if (url && !/^https?:\/\//i.test(url)) { alert('The link needs to start with https://'); return false; }
+    const ref = firebase.database().ref('appSettings/woodlandsTrainingUrl');
+    try {
+      await (url ? ref.set(url) : ref.remove());
+      return true;
+    } catch (e) {
+      alert("Couldn't save the link — check your signal and try again.");
+      return false;
+    }
+  };
+  const renderTrainingListItem = (key) => {
+    const course = TRAINING_COURSES[key];
+    const external = EXTERNAL_TRAINING_COURSES[key];
+    if (!course && !external) return null;
+    if (external) {
+      return (
+        <div key={key} className="rounded-lg px-4 py-3" style={{ background: COLORS.surfaceRaised, border: `1px solid ${COLORS.line}` }}>
+          <p className="text-sm font-semibold mb-1">{external.label}</p>
+          <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>{external.description}</p>
+          <div className="flex gap-2 flex-wrap">
+            <a
+              href={externalCourseUrl(key)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-xs font-display uppercase tracking-wider font-semibold px-3 py-2 rounded-lg"
+              style={{ color: COLORS.accent, background: COLORS.surface, border: `1px solid ${COLORS.line}`, textDecoration: 'none' }}
+            >
+              Open Course ↗
+            </a>
+            <button
+              onClick={() => markVideoWatched(key)}
+              className="text-xs font-display uppercase tracking-wider font-semibold px-3 py-2 rounded-lg"
+              style={{ color: '#1B1F19', background: COLORS.accent }}
+            >
+              ✓ Mark Complete
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <button
+        key={key}
+        onClick={() => {
+          setScreen('safety');
+          setTrainingExpanded(true);
+          setSelectedCourse(key);
+          setQuizAnswers({});
+          setQuizResult(null);
+          setVideoSlideIndex(0);
+          startQuizSession(key);
+          if (COURSE_VIDEO_CHECKPOINTS[key]) {
+            setCourseStage('video');
+            playTrainingSlide(key, 0);
+          } else {
+            setCourseStage('modules');
+          }
+        }}
+        className="w-full flex items-center justify-between gap-3 rounded-lg px-4 py-3 text-left"
+        style={{ background: COLORS.surfaceRaised, border: `1px solid ${COLORS.line}` }}
+      >
+        <span>
+          <span className="text-sm font-semibold block">{course.label}</span>
+          <span className="text-xs" style={{ color: COLORS.inkDim }}>{course.noQuiz ? 'Watch the video' : 'Watch and pass the quiz'}</span>
+        </span>
+        <span className="text-xs font-bold flex-shrink-0" style={{ color: COLORS.progress }}>Start →</span>
+      </button>
+    );
+  };
+  // Emergency response phone list — a single ordered array of header
+  // and contact rows (see the emergencyContacts state comment above).
+  // Always rewritten as a whole array on every edit rather than patched
+  // in place, since inserts/deletes/reorders all shift positions anyway
+  // and the list is small enough that this is simpler and cheap.
+  const saveEmergencyContacts = async (list) => {
+    await firebase.database().ref('emergencyContacts').set(list).catch(() => alert("Couldn't save — check your signal and try again."));
+  };
+  const addEmergencyHeader = () => saveEmergencyContacts([...emergencyContacts, { id: uid(), type: 'header', text: 'New Section' }]);
+  const addEmergencyContactRow = () => saveEmergencyContacts([...emergencyContacts, { id: uid(), type: 'contact', name: '', phone: '' }]);
+  const updateEmergencyItem = (id, patch) => saveEmergencyContacts(emergencyContacts.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  const removeEmergencyItem = (id) => saveEmergencyContacts(emergencyContacts.filter((item) => item.id !== id));
+  const reorderEmergencyContacts = (newOrderIds) => {
+    const byId = {};
+    emergencyContacts.forEach((item) => { byId[item.id] = item; });
+    saveEmergencyContacts(newOrderIds.map((id) => byId[id]).filter(Boolean));
+  };
+  // Toggles one unit in or out of someone's list of alternate jobs — admin
+  // can check as many as apply. An empty resulting list removes the field
+  // entirely (rather than storing an empty array) so this person cleanly
+  // goes back to having no alternates at all.
+  const toggleAltAssignedUnit = async (name, unit) => {
+    const slug = slugForMechanic(name);
+    const current = altListFor(name);
+    const next = current.includes(unit) ? current.filter((u) => u !== unit) : [...current, unit];
+    const ref = firebase.database().ref('altUnitAssignments/' + slug);
+    await (next.length > 0 ? ref.set(next) : ref.remove()).catch(() => alert("Couldn't save that assignment — check your signal and try again."));
+  };
+  // Production types — a unit tagged with one of these gets the full
+  // production Shift screen (tree counts, spruce/aspen, etc.) and counts as
+  // 'production' for job type.
+  const MACHINE_TYPE_LABELS = {
+    buncher: 'Buncher', processor: 'Processor', skidder: 'Skidder', loader: 'Log Loader',
+    crawler: 'Crawler', grader: 'Grader', winch: 'Winch Truck', fuel: 'Fuel Truck', excavator: 'Excavator',
+  };
+  // Support equipment — tagging a unit with one of these is purely for
+  // organizing the unit list. Anyone assigned to one of these still gets the
+  // plain mechanic clock in/out, same as having no unit at all.
+  const SUPPORT_TYPE_LABELS = {
+    truck: 'Service Truck', pickup: 'Pickup', trailer: 'Trailer', lightTower: 'Light Tower', genset: 'Genset',
+  };
+  // Which unit types are actual drivable vehicles — this is what gates
+  // the "Assigned drivers" feature (Unit Numbers + the map marker
+  // detail). Heavy equipment (buncher, processor, skidder, etc.) is
+  // operated in place, not driven, so it never needed a driver
+  // assignment; trailers and light towers are towed/stationary, not
+  // self-driven either.
+  const VEHICLE_UNIT_TYPES = ['truck', 'pickup', 'winch', 'fuel'];
+  // Voltage-cutoff purposes only: which units run 12V vs 24V systems.
+  // Normally this follows VEHICLE_UNIT_TYPES, but WT1 is a 12V system
+  // even though it's tagged/used as a production unit, not one of the
+  // vehicle types above — so it's called out explicitly here rather than
+  // by unit type. Add any other exceptions like it to this same list.
+  const TWELVE_VOLT_UNIT_OVERRIDES = ['WT1'];
+  const is12VoltUnit = (unitName) =>
+    VEHICLE_UNIT_TYPES.includes(unitTypes[slugForUnit(unitName)]) || TWELVE_VOLT_UNIT_OVERRIDES.includes(unitName);
+  // Every unit whose last Samsara voltage reading is below the cutoff
+  // for its type — feeds the low-voltage banner shown on every screen.
+  // Recomputed whenever fresh diagnostics come in; no reading yet for a
+  // unit just means it's left out, not flagged.
+  const lowVoltageUnits = units
+    .map((unit) => {
+      if (voltageMonitoringDisabled[slugForUnit(unit)]) return null;
+      const diag = samsaraDiagnostics[slugForUnit(unit)];
+      if (!diag) return null;
+      // Samsara's own alert (battery under 21 V for 30 s) tags the machine;
+      // the backend mirrors that as lowBattery. It shows with no number.
+      if (diag.lowBattery === true) return { name: unit, voltage: diag.voltage != null && isLowVoltage(diag.voltage, is12VoltUnit(unit)) ? diag.voltage : null };
+      if (diag.voltage == null) return null;
+      return isLowVoltage(diag.voltage, is12VoltUnit(unit)) ? { name: unit, voltage: diag.voltage } : null;
+    })
+    .filter(Boolean);
+  // Machines past the oil-change interval (same test the auto work order uses). Clears as soon
+  // as the oil change work order is closed and the new baseline is recorded.
+  // Time-based oil reminder (genset / light tower with no Samsara hours). Returns null unless the
+  // unit is an eligible type, has no Samsara hours, has the reminder switched on and a last-change date.
+  const timedOilInfo = (unit) => {
+    const slug = slugForUnit(unit);
+    if (!TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
+    const diag = samsaraDiagnostics[slug];
+    if (diag && diag.hours != null) return null;
+    const cfg = oilReminders[slug];
+    const date = oilChangeDates[slug];
+    if (!cfg || !cfg.on || !date) return null;
+    const days = Number(cfg.days) > 0 ? Number(cfg.days) : DEFAULT_OIL_REMINDER_DAYS;
+    const daysSince = wholeDaysBetween(date, localDateStr());
+    const daysLeft = days - daysSince;
+    return { slug, date, days, daysSince, daysLeft, overdue: daysLeft <= 0, soon: daysLeft > 0 && daysLeft <= OIL_REMINDER_SOON_DAYS };
+  };
+  const oilOverdueUnits = units
+    .map((unit) => {
+      const slug = slugForUnit(unit);
+      const timed = timedOilInfo(unit);
+      if (timed) return timed.overdue ? { name: unit, over: -timed.daysLeft, days: true } : null;
+      const diag = samsaraDiagnostics[slug];
+      const baseline = oilChangeBaselines[slug];
+      if (!diag || diag.hours == null || baseline == null) return null;
+      const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE_INTERVAL_HOURS;
+      if (!isOilChangeDue(diag.hours, baseline, interval)) return null;
+      return { name: unit, over: Math.round(diag.hours - baseline - interval) };
+    })
+    .filter(Boolean);
+  // Job type is now fully derived from the unit itself — no separate stored
+  // choice. Only an actual production-type unit makes someone 'production';
+  // a truck/pickup/trailer/light tower (or nothing at all) is 'mechanic' —
+  // this is also why "mechanic" is the safe default for anyone unassigned,
+  // matching the whole existing crew automatically.
+  // Job type comes from the assigned "unit": a real production machine type
+  // means operator ('production'), the special value '__cook__' means cook
+  // (no machine, simple clock in/out, paid by the day), anything else is a
+  // mechanic.
+  const jobTypeForUnit = (unit, utMap) => ((unit === '__cook__' || unit === '__day__') ? 'cook' : (MACHINE_TYPE_LABELS[machineType(unit, utMap)] ? 'production' : 'mechanic'));
+  const jobTypeFor = (name) => jobTypeForUnit(assignedUnitFor(name), unitTypes);
+  const usesShiftScreen = (jobType) => jobType === 'production' || jobType === 'cook';
+  // Alternate-job helpers — for the few people who regularly switch between
+  // more than one job (e.g. a mechanic who also drives the winch truck, or
+  // covers a second machine sometimes). hasAltRole gates whether that
+  // person ever sees a choice at all; everyone without any alternates set
+  // never sees any of this.
+  // Safe read for alternate jobs — anyone whose alternate was set up before
+  // this became a list is still storing a plain string in Firebase, not an
+  // array, since the format changed but existing data didn't get migrated.
+  // Normalizing here means both the old and new shapes work correctly,
+  // rather than crashing the moment old data gets touched.
+  const altListFor = (name) => {
+    const v = altUnitAssignments[slugForMechanic(name)];
+    if (Array.isArray(v)) return v;
+    if (v) return [v];
+    return [];
+  };
+  const hasAltRole = (name) => altListFor(name).length > 0;
+  const jobTypeForValue = (value) => (value === '__mechanic__' ? 'mechanic' : jobTypeForUnit(value, unitTypes));
+  // ---- Only download what this person actually uses ----
+  const [roleInfoReady, setRoleInfoReady] = useState(false);
+  useEffect(() => {
+    if (!currentMechanic) return undefined;
+    let live = true;
+    Promise.all(['admins', 'roles', 'boardAccess', 'unitAssignments', 'altUnitAssignments', 'unitTypes']
+      .map((p) => firebase.database().ref(p).once('value')))
+      .then(() => setTimeout(() => { if (live) setRoleInfoReady(true); }, 0))
+      .catch(() => {});
+    return () => { live = false; };
+  }, [currentMechanic]);
+  const accessKnown = !!currentMechanic && (roleInfoReady || Object.keys(unitAssignments).length > 0);
+  const canBoard = accessKnown && hasBoardAccess(currentMechanic);
+  const isDriver = accessKnown && [assignedUnitFor(currentMechanic), ...altListFor(currentMechanic), todaysJobChoice]
+    .some((v) => v && v !== '__mechanic__' && machineType(v, unitTypes) === 'winch');
+  const canSeeLogs = accessKnown && (seesEveryone || isDriver);
+
+  // Work order board and checklists: mechanics, admin and safety only.
+  const activeOrderRef = useRef(null);
+  activeOrderRef.current = screen === 'order' ? activeOrderId : null;
+  useEffect(() => {
+    if (!accessKnown) return undefined;
+    if (!canBoard || isLowData()) {
+      setOrders((prev) => (prev.length ? [] : prev));
+      cacheSet('orders', []);
+      return undefined;
+    }
+    const ordersRef = firebase.database().ref('workOrders');
+    const templatesRef = firebase.database().ref('templates');
+    const failed = (label) => (err) => {
+      if (typeof showFatalError === 'function') showFatalError(`Couldn't load ${label} — ${err && err.message ? err.message : err}`);
+    };
+    // "Done" sorts before "In Progress" and "Open", so this leaves finished ones on the server.
+    const ordersQuery = showDone ? ordersRef : ordersRef.orderByChild('status').startAt('I');
+    let onOrders = null;
+    let stopped = false;
+    (async () => {
+      await selfHealMigration('orders', 'workOrders', 'work orders');
+      if (stopped) return;
+      onOrders = ordersQuery.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        const openId = activeOrderRef.current;
+        setOrders((prev) => {
+          // Keep the order on screen if it was just marked Done, while finished ones load.
+          const held = !showDone && openId && !val.some((o) => o.id === openId) && prev.find((o) => o.id === openId);
+          if (held) setTimeout(() => setShowDone(true), 0);
+          return held ? [...val, held] : val;
+        });
+        setOrdersLive(true);
+      }, failed('work orders'));
+    })();
+    const onTemplates = templatesRef.on('value', (snap) => {
+      const t = snap.val();
+      if (t) {
+        setTemplates(t);
+        cacheSet('templates', t);
+      } else {
+        templatesRef.set(DEFAULT_TEMPLATES);
+      }
+    }, failed('checklist templates'));
+    return () => {
+      stopped = true;
+      setOrdersLive(false);
+      if (onOrders) ordersQuery.off('value', onOrders);
+      templatesRef.off('value', onTemplates);
+    };
+  }, [accessKnown, canBoard, showDone]);
+
+  // Driver logs and pre-trips: the driver (last 30 days), admin and safety.
+  useEffect(() => {
+    if (!accessKnown) return undefined;
+    if (!canSeeLogs) {
+      setDriverLogs((prev) => (prev.length ? [] : prev));
+      setPreTripInspections((prev) => (prev.length ? [] : prev));
+      cacheSet('driverLogs', []);
+      cacheSet('preTripInspections', []);
+      return undefined;
+    }
+    const monthAgo = daysAgo(30).getTime().toString(36);
+    const scoped = (path, from) => {
+      const base = firebase.database().ref(path);
+      return from ? base.orderByKey().startAt(from) : base;
+    };
+    const logRef = scoped('driverLogRecords', seesEveryone ? (historyAll ? null : logFrom) : monthAgo);
+    // Office: pre-trips from the last two days (the 24-hour check) until a screen asks for more.
+    const inspRef = scoped('inspectionRecords', seesEveryone ? (historyAll ? null : (isDriver ? logFrom : inspFrom)) : monthAgo);
+    let onLog = null;
+    let onInsp = null;
+    let stopped = false;
+    (async () => {
+      await selfHealMigration('driverLogs', 'driverLogRecords', 'driver logs');
+      await selfHealMigration('preTripInspections', 'inspectionRecords', 'pre-trip inspections');
+      if (stopped) return;
+      onLog = logRef.on('value', (snap) => {
+        const val = applyPendingWrites('driverLogs', Object.values(snap.val() || {}));
+        setDriverLogs(val);
+        cacheSet('driverLogs', val);
+        setDriverLogsLive(true);
+      });
+      onInsp = inspRef.on('value', (snap) => {
+        const val = Object.values(snap.val() || {});
+        setPreTripInspections(val);
+        cacheSet('preTripInspections', val);
+      });
+    })();
+    return () => {
+      stopped = true;
+      if (onLog) logRef.off('value', onLog);
+      if (onInsp) inspRef.off('value', onInsp);
+    };
+  }, [accessKnown, canSeeLogs, seesEveryone, isDriver, historyAll, logFrom, inspFrom]);
+
+  // What changed in this update, once per person (not in Diagnostics "View as").
+  useEffect(() => {
+    if (!accessKnown || window.__viewAs) return undefined;
+    showWhatsNew(currentMechanic, seesEveryone);
+    return () => { const el = document.getElementById('whats-new'); if (el) el.remove(); };
+  }, [currentMechanic, accessKnown, seesEveryone]);
+
+  // Banked hours totals for everyone need every shift ever.
+  useEffect(() => { if (screen === 'bankedHours' && seesEveryone) setHistoryAll(true); }, [screen, seesEveryone]);
+  useEffect(() => { setHistoryAll(false); setWideShifts(false); setWideInspections(false); setOlderWeeks(0); setShowDone(false); }, [currentMechanic]);
+
+  // One work order straight from the database, for people who don't load the board
+  // (an operator closing their own downtime). Falls back to the phone's copy.
+  const getOrder = async (id, mustBeFresh) => {
+    try {
+      const snap = await withTimeout(firebase.database().ref('workOrders/' + id).once('value'), 3000);
+      return snap.val() || null;
+    } catch (e) {
+      return (mustBeFresh && !canBoard) ? null : (orders.find((o) => o.id === id) || null);
+    }
+  };
+
+  const finishedOrderExists = async (id) => {
+    try { return (await withTimeout(firebase.database().ref('workOrders/' + id).once('value'), 5000)).exists(); }
+    catch (e) { return true; } // can't tell (no signal): don't create, try again later
+  };
+
+  // The oil-overdue banner is for mechanics only: whoever is signed in and working as a mechanic
+  // today (their assigned unit isn't a production machine, or they picked Mechanic as today's job).
+  const oilBannerUnits = (currentMechanic && (todaysJobChoice ? jobTypeForValue(todaysJobChoice) : jobTypeFor(currentMechanic)) === 'mechanic') ? oilOverdueUnits : [];
+  // The full list of options someone with alternates can choose from today
+  // — their primary first, then each configured alternate — each resolved
+  // to a real label and job type, ready to drive a dropdown directly.
+  const altOptionsFor = (name) => {
+    const primaryUnit = assignedUnitFor(name);
+    const primaryValue = primaryUnit || '__mechanic__';
+    const primaryLabel = primaryUnit === '__cook__' ? '🍳 Cook' : primaryUnit === '__day__' ? '👷 Day rate' : primaryUnit ? `🚜 ${primaryUnit}` : '🔧 Mechanic';
+    const alternates = altListFor(name);
+    const altOpts = alternates
+      .filter((v) => v !== primaryValue) // don't double-list their primary if it was also checked as an alternate
+      .map((v) => ({ value: v, label: v === '__mechanic__' ? '🔧 Mechanic' : `🚜 ${v}`, jobType: jobTypeForValue(v) }));
+    return [{ value: primaryValue, label: primaryLabel, jobType: jobTypeForValue(primaryValue) }, ...altOpts];
+  };
+
+  // Where someone lands immediately after signing in. Production employees
+  // go straight to their Shift screen; admins land on the Admin screen
+  // itself, since that's effectively their home base now; everyone else
+  // (mechanics) lands on the work order dashboard, their daily tool.
+  const landingScreenFor = (name) => {
+    if (admins.includes(name)) return 'admin';
+    // Someone who picked "Working as today: Mechanic" gets the board as home.
+    if (todaysJobChoice && name === currentMechanic) return usesShiftScreen(jobTypeForValue(todaysJobChoice)) ? 'shift' : 'dashboard';
+    return usesShiftScreen(jobTypeFor(name)) ? 'shift' : 'dashboard';
+  };
+  // Same fresh-page-load risk as checkAndPromptEmail above, but higher
+  // stakes: right after a fresh login (new device, or cache cleared),
+  // unitAssignments/unitTypes may still be empty because their Firebase
+  // listeners haven't delivered a first snapshot yet. jobTypeFor() falls
+  // back to 'mechanic' whenever it can't see a real unit assignment — a
+  // safe default in general, but it means a production employee logging in
+  // during that narrow window gets routed to the mechanic dashboard instead
+  // of their Shift screen, and if they clock in there, the wrong-typed
+  // timesheet entry that creates is permanent (job type is only decided at
+  // the moment of clocking in, never re-checked afterward). A direct,
+  // current read right before routing avoids that.
+  const freshLandingScreenFor = async (name) => {
+    if (admins.includes(name)) return 'admin';
+    try {
+      // Firebase .once() never fails on a weak/stalled connection — it just
+      // waits forever, which made tapping a name appear to do nothing. Give
+      // it 4 seconds, then fall through to the offline answer below.
+      const withTimeout = (promise) => Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000))]);
+      const [uaSnap, utSnap] = await withTimeout(Promise.all([
+        firebase.database().ref('unitAssignments').once('value'),
+        firebase.database().ref('unitTypes').once('value'),
+      ]));
+      const ua = uaSnap.val() || {};
+      const ut = utSnap.val() || {};
+      setUnitAssignments(ua);
+      setUnitTypes(ut);
+      cacheSet('unitAssignments', ua);
+      cacheSet('unitTypes', ut);
+      const unit = ua[slugForMechanic(name)] || '';
+      const landing = usesShiftScreen(jobTypeForUnit(unit, ut)) ? 'shift' : 'dashboard';
+      // Remember the last real answer on this phone, so a weak-signal login
+      // later can't drop a machine operator onto the work order board.
+      try { localStorage.setItem('landingKind_' + name, landing); } catch (e2) { /* ignore */ }
+      return landing;
+    } catch (e) {
+      // Offline / timed out — use the last real answer saved on this phone
+      // (operators never default to the board), else whatever is loaded.
+      let remembered = null;
+      try { remembered = localStorage.getItem('landingKind_' + name); } catch (e2) { /* ignore */ }
+      if (remembered === 'shift') return 'shift';
+      return usesShiftScreen(jobTypeFor(name)) ? 'shift' : 'dashboard';
+    }
+  };
+
+  // Same race as freshLandingScreenFor above, different symptom: opening
+  // the pre-trip form reads assignedUnitFor() from React state, which can
+  // still be showing stale/cached unitAssignments if this is called soon
+  // after login/reload, before the live Firebase listener has delivered
+  // the real values. That mistags the whole inspection under the wrong
+  // (or an empty) unit name, so it silently never shows up under the
+  // truck it was actually done on. Re-fetching fresh right before opening
+  // the form — same pattern as login — closes that window.
+  const openPreTripForm = async (trailerOnly) => {
+    try {
+      const [uaSnap, utSnap] = await withTimeout(Promise.all([
+        firebase.database().ref('unitAssignments').once('value'),
+        firebase.database().ref('unitTypes').once('value'),
+      ]), 2500);
+      const ua = uaSnap.val() || {};
+      const ut = utSnap.val() || {};
+      setUnitAssignments(ua);
+      setUnitTypes(ut);
+      cacheSet('unitAssignments', ua);
+      cacheSet('unitTypes', ut);
+    } catch (e) {
+      // Offline or weak signal (gave up after 2.5 s) — nothing fresher available than what's already
+      // loaded; fall back to whatever's currently in state/cache.
+    }
+    setPreTripTrailerOnly(trailerOnly === true); // a click event passed in by mistake counts as false
+    setShowPreTripForm(true);
+  };
+
+  // Groups the crew by job/machine type for any dropdown that needs to show
+  // everyone together but organized — Mechanics first, then one group per
+  // machine type, only including types that actually have someone on them.
+  const groupedEmployees = () => {
+    const sorted = mechanics.slice().sort((a, b) => a.localeCompare(b));
+    const groups = [{ label: 'Mechanics', names: sorted.filter((m) => jobTypeFor(m) === 'mechanic') }];
+    Object.entries(MACHINE_TYPE_LABELS).forEach(([type, label]) => {
+      const names = sorted.filter((m) => jobTypeFor(m) === 'production' && machineType(assignedUnitFor(m), unitTypes) === type);
+      if (names.length > 0) groups.push({ label, names });
+    });
+    const cooks = sorted.filter((m) => jobTypeFor(m) === 'cook');
+    if (cooks.length > 0) groups.push({ label: 'Cooks', names: cooks });
+    return groups;
+  };
+  // Every assignable unit, grouped the same way — Service Trucks (and other
+  // support equipment) first, then one group per machine type. Used anywhere
+  // someone picks a unit (invite form, Employees reassignment) so the choice
+  // itself is what determines mechanic vs. production, instead of a separate
+  // toggle.
+  const groupedUnitOptions = () => {
+    const groups = [];
+    Object.entries(SUPPORT_TYPE_LABELS).forEach(([type, label]) => {
+      const typeUnits = units.filter((u) => u && unitTypes[slugForUnit(u)] === type);
+      if (typeUnits.length > 0) groups.push({ label, units: typeUnits });
+    });
+    Object.entries(MACHINE_TYPE_LABELS).forEach(([type, label]) => {
+      const typeUnits = units.filter((u) => u && unitTypes[slugForUnit(u)] === type);
+      if (typeUnits.length > 0) groups.push({ label, units: typeUnits });
+    });
+    return groups;
+  };
+
+  // ---- Production shift lifecycle (ported from the standalone Timesheets app) ----
+  const persistProductionShifts = async (next) => {
+    const check = await safeToOverwrite('productionShifts', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} entries loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      return;
+    }
+    setProductionShifts(next);
+    try {
+      await firebase.database().ref('productionShifts').set(stripUndefined(next));
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await firebase.database().ref('productionShifts').set(stripUndefined(next));
+      } catch (e2) {
+        alert("Couldn't save — check your signal and try again. This action was NOT recorded.");
+      }
+    }
+  };
+  const saveOneProductionShift = async (shift) => {
+    if (shift && (shift.end || shift.start)) flagItemChanged('prod', shift.id, localDateFromIso(shift.start || shift.end), 'Changed');
+    setProductionShifts((prev) => {
+      const next = prev.some((s) => s.id === shift.id) ? prev.map((s) => (s.id === shift.id ? shift : s)) : [...prev, shift];
+      cacheSet('productionShifts', next);
+      return next;
+    });
+    await queueWrite('productionShifts', { kind: 'save', entry: shift });
+  };
+  const patchOneProductionShift = async (shiftId, patch) => {
+    { const prevS = productionShifts.find((x) => x.id === shiftId); if (prevS && (prevS.end || prevS.start)) flagItemChanged('prod', shiftId, localDateFromIso(prevS.start || prevS.end), 'Changed'); }
+    setProductionShifts((prev) => {
+      const next = prev.map((s) => (s.id === shiftId ? { ...s, ...patch } : s));
+      cacheSet('productionShifts', next);
+      return next;
+    });
+    await queueWrite('productionShifts', { kind: 'patch', entryId: shiftId, patch });
+  };
+  const deleteOneProductionShift = async (shiftId) => {
+    { const prevS = productionShifts.find((x) => x.id === shiftId); if (prevS && (prevS.end || prevS.start)) flagItemChanged('prod', shiftId, localDateFromIso(prevS.start || prevS.end), 'Changed'); }
+    setProductionShifts((prev) => {
+      const next = prev.filter((s) => s.id !== shiftId);
+      cacheSet('productionShifts', next);
+      return next;
+    });
+    await queueWrite('productionShifts', { kind: 'delete', entryId: shiftId });
+  };
+  const persistDriverLogs = async (next) => {
+    const check = await safeToOverwrite('driverLogs', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} entries loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      return;
+    }
+    setDriverLogs(next);
+    try {
+      await firebase.database().ref('driverLogs').set(stripUndefined(next));
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await firebase.database().ref('driverLogs').set(stripUndefined(next));
+      } catch (e2) {
+        alert("Couldn't save — check your signal and try again. This action was NOT recorded.");
+      }
+    }
+  };
+  const saveOneDriverLog = async (log) => {
+    const next = driverLogs.some((l) => l.id === log.id) ? driverLogs.map((l) => (l.id === log.id ? log : l)) : [...driverLogs, log];
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    await queueWrite('driverLogs', { kind: 'save', entry: log });
+  };
+  const patchOneDriverLog = async (logId, patch) => {
+    const next = driverLogs.map((l) => (l.id === logId ? { ...l, ...patch } : l));
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    await queueWrite('driverLogs', { kind: 'patch', entryId: logId, patch });
+  };
+  const deleteOneDriverLog = async (logId) => {
+    const next = driverLogs.filter((l) => l.id !== logId);
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    await queueWrite('driverLogs', { kind: 'delete', entryId: logId });
+  };
+  const bulkSaveDriverLogs = async (logsArray) => {
+    const next = [...driverLogs, ...logsArray];
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    await queueWrite('driverLogs', { kind: 'bulkSave', entries: logsArray });
+  };
+
+  const persistPreTripInspections = async (next) => {
+    const check = await safeToOverwrite('preTripInspections', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} entries loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      return;
+    }
+    setPreTripInspections(next);
+    try {
+      await firebase.database().ref('preTripInspections').set(stripUndefined(next));
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await firebase.database().ref('preTripInspections').set(stripUndefined(next));
+      } catch (e2) {
+        alert("Couldn't save — check your signal and try again. This action was NOT recorded.");
+      }
+    }
+  };
+  const saveOneInspection = async (inspection) => {
+    const next = [...preTripInspections, inspection];
+    setPreTripInspections(next);
+    cacheSet('preTripInspections', next);
+    await queueWrite('preTripInspections', { kind: 'save', entry: inspection });
+  };
+  const deleteOneInspection = async (inspectionId) => {
+    const next = preTripInspections.filter((insp) => insp.id !== inspectionId);
+    setPreTripInspections(next);
+    cacheSet('preTripInspections', next);
+    await queueWrite('preTripInspections', { kind: 'delete', entryId: inspectionId });
+  };
+
+  const deletePreTripInspection = async (inspectionId) => {
+    await deleteOneInspection(inspectionId);
+    setExpandedPreTripId(null);
+  };
+
+  const persistMaps = async (next) => {
+    const check = await safeToOverwrite('maps', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} entries loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      return;
+    }
+    setMaps(next);
+    try {
+      await firebase.database().ref('maps').set(stripUndefined(next));
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await firebase.database().ref('maps').set(stripUndefined(next));
+      } catch (e2) {
+        alert("Couldn't save — check your signal and try again. This action was NOT recorded.");
+      }
+    }
+  };
+  const saveOneMap = async (map) => {
+    const next = maps.some((m) => m.id === map.id) ? maps.map((m) => (m.id === map.id ? map : m)) : [...maps, map];
+    setMaps(next);
+    cacheSet('maps', next);
+    await queueWrite('maps', { kind: 'save', entry: map });
+  };
+  const patchOneMap = async (mapId, patch) => {
+    // A local-only map (loaded from Files, this device only) has no
+    // Firebase record to patch — e.g. calibrating it just updates its
+    // entry in localMaps/localStorage instead.
+    if (localMaps.some((m) => m.id === mapId)) {
+      const next = localMaps.map((m) => (m.id === mapId ? { ...m, ...patch } : m));
+      setLocalMaps(next);
+      cacheSet('localMaps', next);
+      return;
+    }
+    const next = maps.map((m) => (m.id === mapId ? { ...m, ...patch } : m));
+    setMaps(next);
+    cacheSet('maps', next);
+    await queueWrite('maps', { kind: 'patch', entryId: mapId, patch });
+  };
+  const deleteOneMap = async (mapId) => {
+    const next = maps.filter((m) => m.id !== mapId);
+    setMaps(next);
+    cacheSet('maps', next);
+    await queueWrite('maps', { kind: 'delete', entryId: mapId });
+  };
+  const bulkPatchMaps = async (patchesById) => {
+    const next = maps.map((m) => (patchesById[m.id] ? { ...m, ...patchesById[m.id] } : m));
+    setMaps(next);
+    cacheSet('maps', next);
+    await queueWrite('maps', { kind: 'bulkPatch', patchesById });
+  };
+  const addMap = async (name, isPublic = true) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const entry = { id: uid(), name: trimmed, isPublic: !!isPublic, isDefault: false, addedBy: currentMechanic };
+    await saveOneMap(entry);
+  };
+  const setMapPublic = async (mapId, isPublic) => {
+    await patchOneMap(mapId, { isPublic });
+  };
+  const setMapAsDefault = async (mapId) => {
+    const patches = {};
+    maps.forEach((m) => { patches[m.id] = { isDefault: m.id === mapId }; });
+    await bulkPatchMaps(patches);
+  };
+  const addSafetyDoc = async (category, title, file) => {
+    if (!file || !title.trim()) return;
+    setUploadingSafetyDoc(true);
+    try {
+      const storageRef = firebase.storage().ref(`safetyDocs/${Date.now()}-${file.name}`);
+      await storageRef.put(file);
+      const url = await storageRef.getDownloadURL();
+      const doc = {
+        id: uid(),
+        category,
+        title: title.trim(),
+        fileName: file.name,
+        url,
+        addedBy: currentMechanic,
+        addedAt: Date.now(),
+      };
+      const next = [...safetyDocs, doc];
+      setSafetyDocs(next);
+      cacheSet('safetyDocs', next);
+      await queueWrite('safetyDocs', { kind: 'save', entry: doc });
+      setShowAddSafetyDoc(null);
+    } catch (e) {
+      alert("Couldn't upload that document — " + (e.message || 'check your signal and try again.'));
+    }
+    setUploadingSafetyDoc(false);
+  };
+  const deleteSafetyDoc = async (docId) => {
+    const next = safetyDocs.filter((d) => d.id !== docId);
+    setSafetyDocs(next);
+    cacheSet('safetyDocs', next);
+    await queueWrite('safetyDocs', { kind: 'delete', entryId: docId });
+  };
+  // Annual permits carry an expiry date so a renewal warning can show
+  // before one lapses; trip permits don't need one (pass null) since
+  // they're inherently short-lived and just get replaced per trip.
+  const addDriverDocument = async (driver, category, title, file, expiryDate) => {
+    if (!file || !title.trim()) return;
+    setUploadingDriverDoc(true);
+    try {
+      const storageRef = firebase.storage().ref(`mapImages/driver-doc-${slugForMechanic(driver)}-${Date.now()}-${file.name}`);
+      await storageRef.put(file);
+      const url = await storageRef.getDownloadURL();
+      const doc = {
+        id: uid(),
+        driver,
+        category, // 'annual' | 'trip'
+        title: title.trim(),
+        fileName: file.name,
+        url,
+        expiryDate: expiryDate || null,
+        addedBy: currentMechanic,
+        addedAt: Date.now(),
+      };
+      await saveDriverDocumentRecord(doc);
+      // Cache the file locally right away, on the device that uploaded
+      // it — so it's available offline immediately rather than only
+      // after someone happens to view it once while online.
+      idbSetDriverDocBlob(doc.id, file);
+    } catch (e) {
+      alert("Couldn't upload that document — " + (e.message || 'check your signal and try again.'));
+    }
+    setUploadingDriverDoc(false);
+  };
+  const renameDriverDocument = async (docId, newTitle) => {
+    await firebase.database().ref('driverDocumentRecords/' + docId + '/title').set(newTitle);
+  };
+  const deleteDriverDocument = async (docId) => {
+    await deleteDriverDocumentRecord(docId);
+    idbDeleteDriverDocBlob(docId);
+  };
+  // Under 30 days left counts as "due soon" — matches the same threshold
+  // already used for the fuel tank ledger, for consistency across the app.
+  const permitRenewalStatus = (expiryDate) => {
+    if (!expiryDate) return null;
+    const daysLeft = Math.ceil((new Date(expiryDate + 'T00:00:00') - new Date(todayStr() + 'T00:00:00')) / (1000 * 60 * 60 * 24));
+    if (daysLeft < 0) return { label: 'Expired', color: '#E07A5F' };
+    if (daysLeft <= 30) return { label: `Renews in ${daysLeft}d`, color: COLORS.progress };
+    return null;
+  };
+  const submitSafetyInspection = async (record) => {
+    const full = {
+      id: uid(),
+      createdBy: currentMechanic,
+      createdAt: Date.now(),
+      reviewedBy: null,
+      reviewedAt: null,
+      ...record,
+    };
+    const next = [...safetyInspections, full];
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    await queueWrite('safetyInspections', { kind: 'save', entry: full });
+    return full;
+  };
+  const reviewSafetyInspection = async (recordId, extra) => {
+    const record = safetyInspections.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = { ...record, reviewedAt: Date.now(), ...extra };
+    const next = safetyInspections.map((r) => (r.id === recordId ? updated : r));
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    await queueWrite('safetyInspections', { kind: 'save', entry: updated });
+  };
+  // Lets an admin correct a single item's OK/N/A/Req.Att. status after an
+  // inspection has already been submitted — e.g. a mechanic actually fixed
+  // something flagged, or an item was mis-tapped during the walk-around.
+  const updateSafetyInspectionItem = async (recordId, itemKey, value) => {
+    const record = safetyInspections.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = { ...record, items: { ...(record.items || {}), [itemKey]: value } };
+    const next = safetyInspections.map((r) => (r.id === recordId ? updated : r));
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    await queueWrite('safetyInspections', { kind: 'save', entry: updated });
+  };
+  const deleteSafetyInspection = async (recordId) => {
+    const next = safetyInspections.filter((r) => r.id !== recordId);
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    await queueWrite('safetyInspections', { kind: 'delete', entryId: recordId });
+  };
+  const submitWorkerOrientation = async (record) => {
+    const full = { id: uid(), createdBy: currentMechanic, createdAt: Date.now(), ...record };
+    const next = [...workerOrientations, full];
+    setWorkerOrientations(next);
+    cacheSet('workerOrientations', next);
+    await queueWrite('workerOrientations', { kind: 'save', entry: full });
+    return full;
+  };
+  const deleteWorkerOrientation = async (recordId) => {
+    const next = workerOrientations.filter((r) => r.id !== recordId);
+    setWorkerOrientations(next);
+    cacheSet('workerOrientations', next);
+    await queueWrite('workerOrientations', { kind: 'delete', entryId: recordId });
+  };
+  // Records one quiz attempt — a retake adds a new record rather than
+  // overwriting, so the full attempt history is kept for admins.
+  // Narration playback for the video-style courses. Lifted to the top
+  // level (rather than defined inside the video-render block) specifically
+  // so it can be called directly, synchronously, from the exact tap that
+  // starts a course — mobile Safari/Chrome only allow audio to start
+  // playing when the play() call happens as an immediate, uninterrupted
+  // continuation of a real user gesture. Routing it through a setTimeout
+  // or a state-driven re-render (even a few ms later) breaks that chain
+  // and the browser silently blocks it — for the recording AND the
+  // built-in-voice fallback, since both are gesture-gated the same way.
+  const chosenTrainingVoice = ttsVoices.find((v) => v.voiceURI === ttsVoiceURI) || pickBestVoice(ttsVoices);
+  // Fully silences + detaches the current recording so a stale clip can never
+  // fire its onended/onerror (which would start a second voice or skip ahead).
+  const killTrainingAudio = () => {
+    const a = trainingAudioRef.current;
+    if (a) {
+      a.onplay = null; a.onended = null; a.onerror = null;
+      try { a.pause(); } catch (e) {}
+      trainingAudioRef.current = null;
+    }
+  };
+  const speakWithBrowserVoice = (text, onDone) => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) {
+      setAudioDebugMsg('This browser has no speech synthesis available at all.');
+      return;
+    }
+    // Never let the browser voice talk over a recording.
+    killTrainingAudio();
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    if (chosenTrainingVoice) utter.voice = chosenTrainingVoice;
+    utter.rate = 0.93;
+    utter.pitch = 1;
+    utter.onstart = () => { setVideoSpeaking(true); setVideoPaused(false); setAudioDebugMsg(''); };
+    utter.onend = () => { setVideoSpeaking(false); setVideoPaused(false); if (onDone) onDone(); };
+    utter.onerror = (e) => { setVideoSpeaking(false); setVideoPaused(false); setAudioDebugMsg('Browser voice also failed: ' + (e && e.error ? e.error : 'unknown error')); };
+    window.speechSynthesis.speak(utter);
+  };
+  // Prefers a pre-recorded narration clip (natural-sounding, generated
+  // ahead of time — see the "Narrator voice" section) under media/ — see
+  // mediaUrlFor in 03-safety-content.js — falling back to the phone's
+  // built-in voice for any slide that doesn't have a recorded clip yet, so
+  // nothing ever goes silent just because audio hasn't been generated for
+  // it. Once played once online, the service worker caches the file
+  // automatically for offline playback after that.
+  // onDone fires when the clip finishes — used to chain straight into the
+  // next slide's narration (see the video render block), which browsers
+  // treat as a continuation of already-permitted playback rather than a
+  // fresh autoplay attempt, as long as it's called synchronously from
+  // here rather than deferred.
+  const speakTraining = (text, audioId, courseKey, onDone) => {
+    killTrainingAudio();
+    if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel();
+    if (!audioId) { speakWithBrowserVoice(text, onDone); return; }
+    const audio = new Audio(mediaUrlFor(audioId));
+    trainingAudioRef.current = audio;
+    const isCurrent = () => trainingAudioRef.current === audio;
+    audio.onplay = () => { if (!isCurrent()) return; setVideoSpeaking(true); setVideoPaused(false); setAudioDebugMsg(''); };
+    audio.onended = () => { if (!isCurrent()) return; setVideoSpeaking(false); setVideoPaused(false); if (onDone) onDone(); };
+    audio.onerror = () => { if (!isCurrent()) return; setAudioDebugMsg(`Recording didn't load (${mediaUrlFor(audioId)}) — falling back to browser voice.`); speakWithBrowserVoice(text, onDone); };
+    audio.play().catch((err) => {
+      // A newer clip replaced this one (or it was stopped) — do nothing, or two voices overlap.
+      if (!isCurrent()) return;
+      setAudioDebugMsg('Recording blocked from playing: ' + (err && err.name ? err.name + ' — ' + err.message : String(err)));
+      speakWithBrowserVoice(text, onDone);
+    });
+  };
+  // True pause — keeps the current clip's position instead of throwing it
+  // away, so Resume picks up where it left off rather than restarting
+  // from the top (that was the old "Pause" bug: it discarded the Audio
+  // element entirely, so hitting play again always replayed from 0:00).
+  const pauseTrainingSpeech = () => {
+    if (trainingAudioRef.current && !trainingAudioRef.current.ended) trainingAudioRef.current.pause();
+    if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.speaking) window.speechSynthesis.pause();
+    setVideoSpeaking(false);
+    setVideoPaused(true);
+  };
+  const resumeTrainingSpeech = () => {
+    if (trainingAudioRef.current && !trainingAudioRef.current.ended) {
+      trainingAudioRef.current.play().catch(() => {});
+      setVideoSpeaking(true);
+      setVideoPaused(false);
+      return;
+    }
+    if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+      setVideoSpeaking(true);
+      setVideoPaused(false);
+    }
+  };
+  // Hard stop — for actually moving on (slide change, exit), not for a
+  // deliberate pause. Throws away position on purpose.
+  const stopTrainingSpeech = () => {
+    if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel();
+    killTrainingAudio();
+    setVideoSpeaking(false);
+    setVideoPaused(false);
+  };
+  // Regenerates the shuffled quiz state for a fresh attempt — call this
+  // any time a course's quiz or video is (re)started (course selection,
+  // "Take the Quiz", Retake). Doesn't touch TRAINING_COURSES or the
+  // question pools themselves; everything downstream (video checkpoints,
+  // the flat quiz screen, scoring) reads from sessionQuiz/
+  // sessionCheckpointQuestions/sessionQuizOrder instead once a session is
+  // running.
+  const shuffleQuestionOptions = (q) => {
+    const order = shuffleArray(q.options.map((_, i) => i));
+    return { ...q, options: order.map((i) => q.options[i]), correct: order.indexOf(q.correct) };
+  };
+  const startQuizSession = (courseKey) => {
+    const pools = WHMIS_QUESTION_POOLS_BY_COURSE[courseKey];
+    if (pools) {
+      // Video-mode course: for each module, randomly draw as many
+      // DISTINCT questions from that module's pool as that module's
+      // checkpoint needs (see COURSE_VIDEO_CHECKPOINTS), then shuffle
+      // each one's answer order too.
+      const counts = COURSE_VIDEO_CHECKPOINTS[courseKey] || {};
+      const drawn = {};
+      Object.keys(counts).forEach((mi) => {
+        const need = counts[mi].length;
+        const pool = pools[mi] || [];
+        drawn[mi] = shuffleArray(pool).slice(0, need).map(shuffleQuestionOptions);
+      });
+      setSessionCheckpointQuestions(drawn);
+      setSessionQuiz(null);
+      setSessionQuizOrder(null);
+      return;
+    }
+    // Flat quiz course (TDG): draw a random subset the size of passScore's
+    // usual quiz length from a larger pool where one exists, otherwise
+    // just shuffle the whole thing — either way, order and options are
+    // freshly randomized every attempt.
+    const fullQuiz = TRAINING_COURSES[courseKey].quiz;
+    const targetCount = Math.min(fullQuiz.length, TRAINING_COURSES[courseKey].quizDrawCount || fullQuiz.length);
+    const drawnQuiz = shuffleArray(fullQuiz).slice(0, targetCount).map(shuffleQuestionOptions);
+    setSessionQuiz(drawnQuiz);
+    setSessionQuizOrder(shuffleArray(drawnQuiz.map((_, i) => i)));
+    setSessionCheckpointQuestions(null);
+  };
+  // Pure function of a course's data — same flattening used by the video
+  // render block, kept here too so playTrainingSlide below doesn't need
+  // that block to exist yet (it's called from the course-selection tap,
+  // before courseStage has even switched to 'video'). Deliberately reads
+  // the checkpoint STRUCTURE straight from the fixed COURSE_VIDEO_CHECKPOINTS
+  // constant rather than anything session-shuffled — this function gets
+  // called from inside a recursive audio-chain closure that can run several
+  // renders removed from a state update, so it needs a value that's
+  // guaranteed identical no matter which render's closure is reading it.
+  // (Only the multiple-choice options get shuffled per attempt — see
+  // sessionQuiz — which is safe to read fresh each render since it never
+  // changes slide count or order, only which text sits in which position.)
+  const buildCourseSlides = (courseKey) => {
+    const course = TRAINING_COURSES[courseKey];
+    const checkpoints = COURSE_VIDEO_CHECKPOINTS[courseKey] || {};
+    // Orientation courses repeat the EXACT same wording, word for word, in
+    // every module except index 2 — the role-specific "Hazards for
+    // [Role]" module buildOrientationModules always splices in at that
+    // fixed position. Sharing one narration clip across all 14 roles for
+    // those identical modules (audioId "orientationBase-...") means
+    // recording ~68 clips once instead of the same lines ~14 separate
+    // times; only the Hazards module (mi === 2) still gets a per-role
+    // audioId. WHMIS/TDG and anything else keep the original
+    // courseKey-based audioId untouched.
+    const isOrientation = !!ORIENTATION_AUTO_COURSES[courseKey];
+    const slides = [];
+    course.modules.forEach((m, mi) => {
+      const audioBase = isOrientation && mi !== 2 ? `orientationBase-${mi}` : `${courseKey}-${mi}`;
+      slides.push({ type: 'title', moduleIndex: mi, title: m.title, audioId: `${audioBase}-title` });
+      m.content.forEach((text, pi) => slides.push({ type: 'text', moduleIndex: mi, title: m.title, text, pictograms: (SLIDE_PICTOGRAMS_BY_COURSE[courseKey] || {})[`${mi}-${pi}`], audioId: `${audioBase}-${pi}` }));
+      (checkpoints[mi] || []).forEach((qi) => slides.push({ type: 'quiz', qi, moduleIndex: mi, audioId: `${courseKey}-quiz-${qi}` }));
+    });
+    return slides;
+  };
+  // Plays slide `idx` of `courseKey`'s video, and — once its narration
+  // ends — automatically advances and plays the next slide too,
+  // continuing the chain until it hits a quiz slide (stops, waits for an
+  // answer) or the end of the course. Always takes an explicit index
+  // rather than reading videoSlideIndex from a closure, so each link in
+  // the chain recomputes fresh instead of a stale one replaying itself.
+  // Called directly from the tap that starts it (course selection, or a
+  // manual Next) so the first audio.play() is a genuine user gesture;
+  // every link after that fires from inside the previous clip's 'ended'
+  // event, which browsers treat as a continuation of already-permitted
+  // playback rather than a fresh autoplay attempt.
+  const playTrainingSlide = (courseKey, idx) => {
+    const slides = buildCourseSlides(courseKey);
+    const s = slides[idx];
+    if (!s || s.type === 'quiz') return;
+    const isLast = idx === slides.length - 1;
+    speakTraining(s.type === 'title' ? s.title : s.text, s.audioId, courseKey, () => {
+      if (isLast) return;
+      setVideoSlideIndex(idx + 1);
+      playTrainingSlide(courseKey, idx + 1);
+    });
+  };
+  const submitTrainingQuiz = async (courseKey, scorePercent, passed, answers) => {
+    const full = {
+      id: uid(),
+      courseKey,
+      mechanic: currentMechanic,
+      scorePercent,
+      passed,
+      answers,
+      completedAt: Date.now(),
+    };
+    const next = [...trainingRecords, full];
+    setTrainingRecords(next);
+    cacheSet('trainingRecords', next);
+    await queueWrite('trainingRecords', { kind: 'save', entry: full });
+    return full;
+  };
+  // Employee signs right after passing — this alone does NOT issue the
+  // certificate (TDG Regs require BOTH signatures — Section 6.3(3)); it
+  // just marks the certificate as awaiting employer countersignature.
+  const signTrainingCertAsEmployee = async (recordId, dataUrl) => {
+    const record = trainingRecords.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = { ...record, employeeSignature: { dataUrl, signedAt: Date.now() } };
+    const next = trainingRecords.map((r) => (r.id === recordId ? updated : r));
+    setTrainingRecords(next);
+    cacheSet('trainingRecords', next);
+    await queueWrite('trainingRecords', { kind: 'save', entry: updated });
+  };
+  // Employer countersignature is what actually issues the certificate —
+  // this is the point the issue date and 3-year expiry get stamped, per
+  // TDG Regulations Section 6.3 (employer must have "reasonable grounds to
+  // believe" the employee is adequately trained before issuing).
+  const signTrainingCertAsEmployer = async (recordId, employerName, dataUrl) => {
+    const record = trainingRecords.find((r) => r.id === recordId);
+    if (!record) return;
+    const issuedAt = Date.now();
+    const expires = new Date(issuedAt);
+    expires.setFullYear(expires.getFullYear() + CERTIFICATE_VALID_YEARS);
+    const updated = {
+      ...record,
+      employerSignature: { name: employerName, dataUrl, signedAt: issuedAt },
+      certIssuedAt: issuedAt,
+      certExpiresOn: expires.toISOString().slice(0, 10),
+    };
+    const next = trainingRecords.map((r) => (r.id === recordId ? updated : r));
+    setTrainingRecords(next);
+    cacheSet('trainingRecords', next);
+    await queueWrite('trainingRecords', { kind: 'save', entry: updated });
+  };
+  // Press and hold a name in the training matrix, then drag it onto another group.
+  useEffect(() => {
+    const h = (e) => { if (matrixDragRef.current && matrixDragRef.current.active && e.cancelable) e.preventDefault(); };
+    document.addEventListener('touchmove', h, { passive: false });
+    return () => document.removeEventListener('touchmove', h);
+  }, []);
+  const matrixPress = (e, person) => {
+    if (!(isAdmin || isSafety)) return;
+    if (e.button !== undefined && e.button > 0) return;
+    if (matrixDragRef.current) return;
+    const d = { id: person.id, name: person.name, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY, active: false, overCat: null, timer: null, scroller: null };
+    matrixDragRef.current = d;
+    const catAt = (x, y) => {
+      const el = document.elementFromPoint(x, y);
+      const box = el && el.closest ? el.closest('[data-matrix-cat]') : null;
+      return box ? box.getAttribute('data-matrix-cat') : null;
+    };
+    const cleanup = () => {
+      clearTimeout(d.timer);
+      clearInterval(d.scroller);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      matrixDragRef.current = null;
+    };
+    const onMove = (ev) => {
+      d.x = ev.clientX; d.y = ev.clientY;
+      if (!d.active) {
+        if (Math.abs(d.x - d.startX) > 10 || Math.abs(d.y - d.startY) > 10) cleanup(); // they're scrolling, not dragging
+        return;
+      }
+      d.overCat = catAt(d.x, d.y);
+      setMatrixDrag({ id: d.id, name: d.name, x: d.x, y: d.y, overCat: d.overCat });
+    };
+    const onUp = async () => {
+      const wasActive = d.active;
+      const cat = d.overCat;
+      cleanup();
+      setMatrixDrag(null);
+      if (wasActive) {
+        matrixSuppressClickRef.current = true;
+        setTimeout(() => { matrixSuppressClickRef.current = false; }, 400);
+        const person = trainingMatrix.find((x) => x.id === d.id);
+        if (cat && person && (person.category || matrixHeaders[0]) !== cat) {
+          await saveTrainingPerson({ ...person, category: cat });
+        }
+      }
+    };
+    const onCancel = () => { cleanup(); setMatrixDrag(null); };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    d.timer = setTimeout(() => {
+      d.active = true;
+      try { if (navigator.vibrate) navigator.vibrate(30); } catch (err) { /* ignore */ }
+      setMatrixDrag({ id: d.id, name: d.name, x: d.x, y: d.y, overCat: catAt(d.x, d.y) });
+      // Keep the page scrolling while a name is held near the top or bottom edge.
+      d.scroller = setInterval(() => {
+        if (d.y < 110) window.scrollBy(0, -14);
+        else if (d.y > window.innerHeight - 110) window.scrollBy(0, 14);
+      }, 16);
+    }, 450);
+  };
+  const saveTrainingPerson = async (person) => {
+    const { pendingCertPhotos, ...rest } = person;
+    const id = rest.id || uid();
+    let certPhotos = rest.certPhotos || [];
+    // Same pattern as incident report photos — upload happens here, once
+    // there's a real id to file them under, not inside the form itself.
+    if (pendingCertPhotos && pendingCertPhotos.length > 0) {
+      const uploaded = await Promise.all(pendingCertPhotos.map(async (p) => {
+        const storageRef = firebase.storage().ref(`trainingCertPhotos/${id}/${Date.now()}-${p.blob.name || 'cert.jpg'}`);
+        await storageRef.put(p.blob);
+        const url = await storageRef.getDownloadURL();
+        return { id: uid(), url, fileName: p.blob.name || 'cert.jpg', addedBy: currentMechanic, addedAt: Date.now(), ...(p.course ? { course: p.course } : {}) };
+      }));
+      certPhotos = [...certPhotos, ...uploaded];
+    }
+    const full = rest.id
+      ? { ...rest, id, certPhotos }
+      : { ...rest, id, certPhotos, createdBy: currentMechanic, createdAt: Date.now() };
+    const next = trainingMatrix.some((p) => p.id === full.id)
+      ? trainingMatrix.map((p) => (p.id === full.id ? full : p))
+      : [...trainingMatrix, full];
+    setTrainingMatrix(next);
+    cacheSet('trainingMatrix', next);
+    await queueWrite('trainingMatrix', { kind: 'save', entry: full });
+  };
+  const deleteTrainingPerson = async (personId) => {
+    const next = trainingMatrix.filter((p) => p.id !== personId);
+    setTrainingMatrix(next);
+    cacheSet('trainingMatrix', next);
+    await queueWrite('trainingMatrix', { kind: 'delete', entryId: personId });
+  };
+
+  // When an admin/safety coordinator has the app open, copy any newly finished
+  // course (quiz passed, video watched, external course marked done) onto the
+  // matching person's matrix record. `courseSynced` remembers which completion
+  // was already copied, so a date someone later edits by hand isn't overwritten
+  // until the course is actually finished again.
+  useEffect(() => {
+    if (!(isAdmin || isSafety) || trainingMatrix.length === 0) return;
+    const courseKeys = [...Object.keys(TRAINING_COURSES), ...Object.keys(EXTERNAL_TRAINING_COURSES)];
+    const completionMs = (courseKey, mechanic) => {
+      const course = TRAINING_COURSES[courseKey];
+      const slug = slugForMechanic(mechanic);
+      if (!course || course.noQuiz) return (videoWatched[slug] && videoWatched[slug][courseKey]) || 0;
+      return trainingRecords
+        .filter((r) => r.courseKey === courseKey && r.mechanic === mechanic && r.passed)
+        .reduce((m, r) => Math.max(m, r.completedAt || 0), 0);
+    };
+    trainingMatrix.forEach((person) => {
+      const emp = mechanics.find((m) => sameTrainingPerson(m, person.name));
+      if (!emp) return;
+      const courseDates = { ...(person.courseDates || {}) };
+      const courseSynced = { ...(person.courseSynced || {}) };
+      const courseExpiry = { ...(person.courseExpiry || {}) };
+      const patch = {};
+      let changed = false;
+      courseKeys.forEach((ck) => {
+        const ms = completionMs(ck, emp);
+        if (!ms || ms <= (courseSynced[ck] || 0)) return;
+        const d = new Date(ms);
+        const dateStr = localDateStr(d);
+        courseDates[ck] = dateStr;
+        courseSynced[ck] = ms;
+        // Quiz courses get a certificate that's good for 3 years; watch-only
+        // orientation videos and outside courses don't expire on their own.
+        if (TRAINING_COURSES[ck] && !TRAINING_COURSES[ck].noQuiz) {
+          const ex = new Date(d);
+          ex.setFullYear(ex.getFullYear() + CERTIFICATE_VALID_YEARS);
+          courseExpiry[ck] = localDateStr(ex);
+        }
+        const map = COURSE_MATRIX_FIELD[ck];
+        if (map) {
+          if (map.addYears) { const e = new Date(d); e.setFullYear(e.getFullYear() + map.addYears); patch[map.field] = localDateStr(e); }
+          else patch[map.field] = dateStr;
+        }
+        changed = true;
+      });
+      if (changed) saveTrainingPerson({ ...person, ...patch, courseDates, courseSynced, courseExpiry });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainingRecords, videoWatched, trainingMatrix, mechanics, isAdmin, isSafety]);
+
+  const submitIncidentReport = async (record) => {
+    const full = {
+      id: uid(),
+      status: 'open',
+      signatures: record.reporterSignature ? [record.reporterSignature] : [],
+      createdBy: currentMechanic,
+      createdAt: Date.now(),
+      ...record,
+    };
+    delete full.reporterSignature;
+    const next = [...incidentReports, full];
+    setIncidentReports(next);
+    cacheSet('incidentReports', next);
+    await queueWrite('incidentReports', { kind: 'save', entry: full });
+    return full;
+  };
+  // Signatures accumulate over time — the reporter signs at filing, an
+  // investigator or an involved party may not sign until days later once
+  // the report's been shared with them, so this appends to whatever's
+  // already there rather than replacing it.
+  const addIncidentReportSignature = async (recordId, signature) => {
+    const record = incidentReports.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = { ...record, signatures: [...(record.signatures || []), signature] };
+    const next = incidentReports.map((r) => (r.id === recordId ? updated : r));
+    setIncidentReports(next);
+    cacheSet('incidentReports', next);
+    await queueWrite('incidentReports', { kind: 'save', entry: updated });
+  };
+  const setIncidentReportStatus = async (recordId, status) => {
+    const record = incidentReports.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = { ...record, status };
+    const next = incidentReports.map((r) => (r.id === recordId ? updated : r));
+    setIncidentReports(next);
+    cacheSet('incidentReports', next);
+    await queueWrite('incidentReports', { kind: 'save', entry: updated });
+  };
+  // Closes out (or reopens) a report while recording who followed up and
+  // what was done — the lightweight path for a small incident that
+  // doesn't need the full investigation form filled in, just a note on
+  // what was actually done about it.
+  const followUpIncidentReport = async (recordId, notes, status) => {
+    const record = incidentReports.find((r) => r.id === recordId);
+    if (!record) return;
+    const updated = {
+      ...record, status,
+      ...(notes ? { followUpNotes: notes, followUpBy: currentMechanic, followUpAt: Date.now() } : {}),
+    };
+    const next = incidentReports.map((r) => (r.id === recordId ? updated : r));
+    setIncidentReports(next);
+    cacheSet('incidentReports', next);
+    await queueWrite('incidentReports', { kind: 'save', entry: updated });
+  };
+  const deleteIncidentReport = async (recordId) => {
+    const next = incidentReports.filter((r) => r.id !== recordId);
+    setIncidentReports(next);
+    cacheSet('incidentReports', next);
+    await queueWrite('incidentReports', { kind: 'delete', entryId: recordId });
+  };
+  const handleIncidentReportAction = async (record, action) => {
+    setIncidentReportActionBusy(record.id);
+    try {
+      const bytes = await buildIncidentReportPdf(record);
+      const fileName = `Incident Report - ${record.dateOfOccurrence || ''} - ${record.exactLocation || ''}.pdf`;
+      if (action === 'print') {
+        printBytes(bytes, 'application/pdf');
+      } else {
+        await shareBytes(bytes, fileName, 'application/pdf', 'Incident Report');
+      }
+    } catch (e) {
+      alert("Couldn't complete that — " + (e.message || 'try again.'));
+    }
+    setIncidentReportActionBusy(null);
+  };
+  // Generates a one-time, 7-day signing link for someone who isn't in the
+  // app — a contractor, a witness, anyone without a login. The link itself
+  // is the proof of who's allowed to sign; opening it hands the visitor
+  // straight to PublicSignScreen with no login required. Actually recording
+  // the signature happens through the Cloud Function (see submitSignature
+  // there), not a direct database write, since this visitor is never
+  // authenticated.
+  const createIncidentSignRequest = async (reportId, signerName, signerRole) => {
+    const token = (crypto.randomUUID ? crypto.randomUUID() : uid() + uid()).replace(/-/g, '');
+    await firebase.database().ref('incidentSignRequests/' + token).set({
+      reportId, signerName, signerRole,
+      createdBy: currentMechanic,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      used: false,
+    });
+    return `${window.location.origin}${window.location.pathname}?signToken=${token}`;
+  };
+  // Hands a specific person the quick Near Miss form, right inside the app
+  // — unlike the incident-report signing links (for people with no
+  // login), this is for someone who already has an account but doesn't
+  // have Safety-section access. They just see a "you've been asked to
+  // report a near miss" prompt the next time they open Safety.
+  const sendNearMissRequest = async (mechanicName) => {
+    const id = uid();
+    await firebase.database().ref('nearMissRequests/' + id).set({
+      id, forMechanic: mechanicName,
+      requestedBy: currentMechanic,
+      requestedAt: Date.now(),
+      completed: false,
+    });
+  };
+  const submitNearMissReport = async (record, requestId) => {
+    const full = { formType: 'nearMiss', incidentTypes: ['Near Miss'], ...record };
+    const saved = await submitIncidentReport(full);
+    if (requestId) {
+      await firebase.database().ref('nearMissRequests/' + requestId).update({ completed: true, completedReportId: saved.id, completedAt: Date.now() });
+    }
+    return saved;
+  };
+  // Adds a unit to the Fuel Tank Ledger's own extra list — the ledger
+  // groups everything by prefix on display, so it'll land in its matching
+  // group automatically rather than needing to be inserted in any
+  // particular spot here.
+  const addFuelTankExtraUnit = async (name) => {
+    let trimmed = name.trim();
+    if (!trimmed) return;
+    // Snap to the existing machine's exact spelling if the capitals differ.
+    const existing = [...units, ...fuelTankRealExtraUnits].find((u) => u.toLowerCase() === trimmed.toLowerCase());
+    if (existing) trimmed = existing;
+    if (fuelTankLedgerUnits.includes(trimmed)) return;
+    // Always add it to the ledger's own list (even if it's a machine that
+    // already exists in the app but isn't a truck/pickup), and clear any
+    // earlier "take off the ledger" hide for it.
+    const base = fuelTankExtraUnits.filter((u) => u !== '!hide:' + trimmed);
+    const isAutoListed = units.includes(trimmed) && ['truck', 'pickup'].includes(unitTypes[slugForUnit(trimmed)]);
+    const next = (isAutoListed || base.includes(trimmed)) ? base : [...base, trimmed];
+    setFuelTankExtraUnits(next);
+    cacheSet('fuelTankExtraUnits', next);
+    await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
+  const removeFuelTankUnit = async (unit) => {
+    if (!window.confirm(`Take ${unit} off the Fuel Tank Ledger? Its past ledger records stay on file.`)) return;
+    let next = fuelTankExtraUnits.filter((u) => u !== unit);
+    if (units.includes(unit) && !next.includes('!hide:' + unit)) next = [...next, '!hide:' + unit];
+    setFuelTankExtraUnits(next);
+    cacheSet('fuelTankExtraUnits', next);
+    await queueWrite('fuelTankExtraUnits', { kind: 'setWhole', value: next });
+  };
+  const deleteInspectionUnit = async (type, unitName) => {
+    const recs = safetyInspections.filter((r) => r.type === type && r.unit === unitName);
+    if (!window.confirm(`Remove unit ${unitName}? This permanently deletes its ${recs.length} inspection record${recs.length === 1 ? '' : 's'}.`)) return;
+    const ids = new Set(recs.map((r) => r.id));
+    const next = safetyInspections.filter((r) => !ids.has(r.id));
+    setSafetyInspections(next);
+    cacheSet('safetyInspections', next);
+    for (const r of recs) await queueWrite('safetyInspections', { kind: 'delete', entryId: r.id });
+  };
+  const saveSubcontractors = async (next) => {
+    setFuelTankSubcontractors(next);
+    cacheSet('fuelTankSubcontractors', next);
+    await queueWrite('fuelTankSubcontractors', { kind: 'setWhole', value: next });
+  };
+  const addSubcontractor = async (name) => {
+    const trimmed = name.trim();
+    if (!trimmed || fuelTankSubcontractors.some((c) => c.name.toLowerCase() === trimmed.toLowerCase())) return;
+    await saveSubcontractors([...fuelTankSubcontractors, { name: trimmed, units: [] }]);
+  };
+  const addSubcontractorUnit = async (company, unit) => {
+    const trimmed = unit.trim();
+    if (!trimmed) return;
+    await saveSubcontractors(fuelTankSubcontractors.map((c) => (
+      c.name === company && !(c.units || []).some((u) => u.toLowerCase() === trimmed.toLowerCase())
+        ? { ...c, units: [...(c.units || []), trimmed] }
+        : c
+    )));
+  };
+  const removeSubcontractorUnit = async (company, unit) => {
+    if (!window.confirm(`Remove ${unit} from ${company}? Past ledger records for it stay on file.`)) return;
+    await saveSubcontractors(fuelTankSubcontractors.map((c) => (c.name === company ? { ...c, units: (c.units || []).filter((u) => u !== unit) } : c)));
+  };
+  const removeSubcontractor = async (company) => {
+    if (!window.confirm(`Remove ${company} and all its units from the list? Past ledger records stay on file.`)) return;
+    await saveSubcontractors(fuelTankSubcontractors.filter((c) => c.name !== company));
+  };
+  const toggleFuelTankReminders = async () => {
+    const next = !fuelTankRemindersPaused;
+    setFuelTankRemindersPaused(next);
+    cacheSet('fuelTankRemindersPaused', next);
+    await queueWrite('fuelTankReminderSettings', { kind: 'setWhole', value: { paused: next } });
+  };
+  // Opens a safety doc by fetching it in-app (rather than navigating an <a>
+  // tag straight to the Firebase Storage URL) so the request passes through
+  // the service worker's cache — same file whether there's signal or not,
+  // once it's been warmed at least once. Building a local blob: URL avoids
+  // ever depending on a live connection to actually render the document.
+  const openSafetyDoc = async (doc) => {
+    setOpeningSafetyDocId(doc.id);
+    try {
+      const res = await fetch(doc.url);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, '_blank');
+    } catch (e) {
+      alert("Couldn't open that document — it hasn't been downloaded to this device yet. Connect once with signal, open Safety, then it'll be available offline after that.");
+    }
+    setOpeningSafetyDocId(null);
+  };
+  // Print or send a doc — for a multi-page PDF, asks which pages first
+  // (blank = all) so "just page 3" doesn't mean handling the whole thing.
+  // Single-page PDFs and plain images skip straight to the action.
+  const handleSafetyDocAction = async (doc, action) => {
+    setSafetyDocActionBusy(doc.id);
+    try {
+      const res = await fetch(doc.url);
+      const blob = await res.blob();
+      const isPdf = /\.pdf$/i.test(doc.fileName || doc.title || '') || blob.type === 'application/pdf';
+      let bytes = await blob.arrayBuffer();
+      let mimeType = blob.type || (isPdf ? 'application/pdf' : 'application/octet-stream');
+
+      if (isPdf) {
+        const pdf = await PDFLib.PDFDocument.load(bytes);
+        const total = pdf.getPageCount();
+        if (total > 1) {
+          const input = window.prompt(`This document has ${total} pages. Which pages would you like? (e.g. "1-3,5") Leave blank for all.`, '');
+          if (input === null) { setSafetyDocActionBusy(null); return; } // cancelled
+          const indices = parsePageRangeInput(input, total);
+          if (indices.length > 0 && indices.length < total) {
+            bytes = await extractPdfPageSubset(bytes, indices);
+          }
+        }
+        mimeType = 'application/pdf';
+      }
+
+      if (action === 'print') {
+        printBytes(bytes, mimeType);
+      } else {
+        await shareBytes(bytes, doc.fileName || `${doc.title}.pdf`, mimeType, doc.title);
+      }
+    } catch (e) {
+      alert("Couldn't complete that — " + (e.message || 'check your signal and try again.'));
+    }
+    setSafetyDocActionBusy(null);
+  };
+  const deleteMap = async (mapId) => {
+    await deleteOneMap(mapId);
+  };
+
+  // Folders — a simple one-level way to sort maps by job or year. The folder
+  // list lives at mapFolders/{id}; each map just remembers its folderId.
+  const addMapFolder = async (name) => {
+    const trimmed = (name || '').trim();
+    if (!trimmed) return;
+    const id = uid();
+    try {
+      await firebase.database().ref('mapFolders/' + id).set({ id, name: trimmed, addedBy: currentMechanic });
+    } catch (e) {
+      alert("Couldn't add the folder — check your signal and try again.");
+    }
+  };
+  const renameMapFolder = async (folderId, name) => {
+    const trimmed = (name || '').trim();
+    if (!trimmed) return;
+    try {
+      await firebase.database().ref('mapFolders/' + folderId + '/name').set(trimmed);
+    } catch (e) {
+      alert("Couldn't rename the folder — check your signal and try again.");
+    }
+  };
+  const deleteMapFolder = async (folderId) => {
+    try {
+      // Maps inside go back to "Unfiled" — they are never deleted with a folder.
+      for (const m of maps.filter((x) => x.folderId === folderId)) {
+        await patchOneMap(m.id, { folderId: null });
+      }
+      await firebase.database().ref('mapFolders/' + folderId).remove();
+    } catch (e) {
+      alert("Couldn't delete the folder — check your signal and try again.");
+    }
+  };
+  const moveMapToFolder = async (mapId, folderId) => {
+    await patchOneMap(mapId, { folderId: folderId || null });
+  };
+
+  const setAreaUnitPref = (unit) => {
+    setAreaUnit(unit);
+    cacheSet('areaUnit', unit);
+  };
+
+  const setMapUnitPref = async (unit) => {
+    setMapUnit(unit);
+    cacheSet('mapUnit', unit);
+    try {
+      await firebase.database().ref('mapSettings/unit').set(unit);
+    } catch (e) {
+      alert("Couldn't save that — check your signal and try again.");
+    }
+  };
+
+  // Replacing the image invalidates any existing calibration — the old
+  // reference points (manual or PDF-extracted) were tied to pixel
+  // positions on the old image, which have no meaning on a newly-rendered
+  // one.
+  const setMapImage = async (mapId, imageUrl, imageWidth, imageHeight, geoData) => {
+    await patchOneMap(mapId, {
+      imageUrl, imageWidth, imageHeight, refPoints: [],
+      geoCorners: (geoData && geoData.corners) || null,
+      geoBBoxFraction: (geoData && geoData.bboxFraction) || null,
+    });
+  };
+  const uploadMachineIcon = async (type, file) => {
+    setUploadingMachineIconType(type);
+    setIconUploadPct(0);
+    try {
+      const blob = await prepareIconBlob(file);
+      const url = await uploadIconBlob(`mapImages/machine-icon-${type}-${Date.now()}.png`, blob, setIconUploadPct);
+      await saveMachineIconOverride(type, url);
+    } catch (e) {
+      alert("Couldn't upload that image — " + (e.message || 'check your signal and try again.'));
+    }
+    setUploadingMachineIconType(null);
+  };
+  const resetMachineIcon = async (type) => {
+    await deleteMachineIconOverride(type);
+  };
+  const uploadUnitIcon = async (unitSlug, file) => {
+    setUploadingUnitIconSlug(unitSlug);
+    setIconUploadPct(0);
+    try {
+      const blob = await prepareIconBlob(file);
+      const url = await uploadIconBlob(`mapImages/unit-icon-${unitSlug}-${Date.now()}.png`, blob, setIconUploadPct);
+      await saveUnitIconOverride(unitSlug, url);
+    } catch (e) {
+      alert("Couldn't upload that image — " + (e.message || 'check your signal and try again.'));
+    }
+    setUploadingUnitIconSlug(null);
+  };
+  const resetUnitIcon = async (unitSlug) => {
+    await deleteUnitIconOverride(unitSlug);
+  };
+  const uploadMapPdf = async (mapId, file) => {
+    setUploadingMapPdf(mapId);
+    try {
+      const { blob, width, height, geoData } = await renderPdfFirstPageToBlob(file);
+      const storageRef = firebase.storage().ref(`mapImages/${mapId}-${Date.now()}.jpg`);
+      await storageRef.put(blob);
+      const url = await storageRef.getDownloadURL();
+      await setMapImage(mapId, url, width, height, geoData);
+      // Keep the original PDF too (on this device only) — this is what
+      // lets "Share PDF" hand the exact same georeferenced file straight
+      // to the Field Map app later, instead of just the rendered image.
+      await idbSetMapImageBlob('pdf:' + mapId, file);
+    } catch (e) {
+      alert("Couldn't process that PDF — " + (e.message || 'try again or try a different file.'));
+    }
+    setUploadingMapPdf(null);
+  };
+
+  // Hands the original georeferenced PDF back out via the iPhone/iPad share
+  // sheet — AirDrop it to a machine's iPad, save it to Files, or email it —
+  // so the same file that was uploaded here can be added on the Field Map
+  // app's "Add map from Files" button.
+  // Shares a single PNG with this map's calibration data (refPoints from
+  // manual 2-point calibration, or geoCorners/geoBBoxFraction from an
+  // auto-georeferenced PDF upload) embedded directly inside the file
+  // itself as a tEXt chunk — no separate JSON file needed, and the image
+  // still opens and looks completely normal anywhere else it's used.
+  // Uses the exact same field names this app stores internally, on the
+  // theory that a receiving app built by referencing this one has the
+  // best shot at recognizing it.
+  const shareGeoreferencedMap = async (map) => {
+    if (!map.imageUrl) {
+      alert("This map doesn't have an image uploaded yet — nothing to share.");
+      return;
+    }
+    if (!isMapGeoreferenced(map)) {
+      alert("This map isn't calibrated yet — calibrate it first so there's real georeferencing data to include.");
+      return;
+    }
+    const baseName = (map.name || 'map').replace(/[^\w\- ]/g, '');
+    try {
+      const res = await fetch(map.imageUrl);
+      const arrayBuffer = await res.arrayBuffer();
+      const geoData = {
+        name: map.name,
+        imageWidth: map.imageWidth,
+        imageHeight: map.imageHeight,
+        refPoints: map.refPoints || null,
+        geoCorners: map.geoCorners || null,
+        geoBBoxFraction: map.geoBBoxFraction || null,
+      };
+      const embeddedBytes = embedJsonInPng(arrayBuffer, JSON.stringify(geoData));
+      // .hcmap instead of .png, and a generic MIME type instead of
+      // image/png — this is still exactly a valid PNG underneath, but a
+      // non-image extension/type keeps iOS's share sheet from treating it
+      // as a Photo, which would route it into the Photos library rather
+      // than Files, and Photos' picker isn't reliable about preserving
+      // custom metadata chunks like this one when it's picked back up.
+      const imageFile = new File([embeddedBytes], baseName + '.hcmap', { type: 'application/octet-stream' });
+      if (navigator.canShare && navigator.canShare({ files: [imageFile] })) {
+        try {
+          await navigator.share({ files: [imageFile], title: baseName });
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return; // user cancelled the share sheet
+          // fall through to the download fallback below
+        }
+      }
+      const url = URL.createObjectURL(imageFile);
+      const a = document.createElement('a');
+      a.href = url; a.download = imageFile.name;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) {
+      alert("Couldn't share this map — check your signal and try again.");
+    }
+  };
+  // Shares the map's actual displayed image via the native share sheet —
+  // unlike shareMapPdf below (which only works on whichever device the
+  // original PDF was uploaded from), this works from any device, since
+  // the image itself is a normal public URL already loading fine for
+  // everyone who opens this map. This is what "share this map with
+  // another device" should actually mean for most people.
+  const shareCurrentMapImage = async (map) => {
+    if (!map.imageUrl) {
+      alert("This map doesn't have an image uploaded yet — nothing to share.");
+      return;
+    }
+    const fileName = (map.name || 'map').replace(/[^\w\- ]/g, '') + '.png';
+    try {
+      const res = await fetch(map.imageUrl);
+      const blob = await res.blob();
+      const file = new File([blob], fileName, { type: blob.type || 'image/png' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: fileName });
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return; // user cancelled the share sheet
+          // fall through to the download fallback below
+        }
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = fileName;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) {
+      alert("Couldn't share this map — check your signal and try again.");
+    }
+  };
+  const shareMapPdf = async (mapId, mapName) => {
+    const blob = await idbGetMapImageBlob('pdf:' + mapId);
+    if (!blob) {
+      alert("The original PDF for this map isn't saved on this device — it needs to be shared from whichever phone or computer it was uploaded from. If that's this device, try re-uploading the PDF here first.");
+      return;
+    }
+    const fileName = (mapName || 'map').replace(/[^\w\- ]/g, '') + '.pdf';
+    const file = new File([blob], fileName, { type: 'application/pdf' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: fileName });
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return; // user cancelled the share sheet
+        // fall through to the download fallback below
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = fileName;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+  // Loads a PDF straight from this device's Files app — no Firebase, no
+  // internet, at any point. Covers both AirDrop and "Save to Files" from an
+  // emailed map: by the time either lands in Files, they're identical to
+  // this function. GeoPDF metadata is still auto-detected exactly the same
+  // way as the admin upload path.
+  const addLocalMapFromFile = async (file) => {
+    setAddingLocalMap(true);
+    try {
+      const { blob, width, height, geoData } = await renderPdfFirstPageToBlob(file);
+      const id = 'local-' + uid();
+      await idbSetMapImageBlob(id, blob);
+      const record = {
+        id,
+        name: file.name.replace(/\.pdf$/i, ''),
+        isPublic: true,
+        isDefault: false,
+        localOnly: true,
+        imageUrl: 'local://' + id, // marker only — the real image comes from IndexedDB via useMapImageSrc
+        imageWidth: width,
+        imageHeight: height,
+        geoCorners: geoData ? geoData.corners : undefined,
+        geoBBoxFraction: geoData ? geoData.bboxFraction : undefined,
+        refPoints: [],
+        addedBy: currentMechanic,
+        addedAt: new Date().toISOString(),
+      };
+      const next = [...localMaps, record];
+      setLocalMaps(next);
+      cacheSet('localMaps', next);
+    } catch (e) {
+      alert("Couldn't load that PDF — " + (e.message || 'try a different file.'));
+    }
+    setAddingLocalMap(false);
+  };
+  const deleteLocalMap = async (mapId) => {
+    await idbDeleteMapImageBlob(mapId);
+    const next = localMaps.filter((m) => m.id !== mapId);
+    setLocalMaps(next);
+    cacheSet('localMaps', next);
+    if (selectedMapId === mapId) setSelectedMapId(null);
+  };
+  // Turns a "this device only" map (loaded from Files) into a normal shared
+  // map: uploads its image to Firebase Storage, creates a public map record
+  // with the same georeferencing, then removes the local-only copy so it
+  // doesn't show up twice on this device.
+  const shareLocalMapWithCrew = async (localId) => {
+    const local = localMaps.find((m) => m.id === localId);
+    if (!local) return;
+    try {
+      const blob = await idbGetMapImageBlob(localId);
+      if (!blob) { alert("This map's image isn't saved on this device anymore — try adding it from Files again."); return; }
+      const newId = uid();
+      const storageRef = firebase.storage().ref(`mapImages/${newId}-${Date.now()}.png`);
+      await storageRef.put(blob);
+      const url = await storageRef.getDownloadURL();
+      await saveOneMap({
+        id: newId,
+        name: local.name,
+        isPublic: true,
+        isDefault: false,
+        addedBy: currentMechanic,
+        imageUrl: url,
+        imageWidth: local.imageWidth,
+        imageHeight: local.imageHeight,
+        geoCorners: local.geoCorners || null,
+        geoBBoxFraction: local.geoBBoxFraction || null,
+        refPoints: local.refPoints || [],
+      });
+      await deleteLocalMap(localId);
+    } catch (e) {
+      alert("Couldn't share that map — " + (e.message || 'check your signal and try again.'));
+    }
+  };
+  const setMapRefPoint = async (mapId, index, point) => {
+    const map = maps.find((m) => m.id === mapId);
+    if (!map) return;
+    const refPoints = [...(map.refPoints || [])];
+    refPoints[index] = point;
+    await patchOneMap(mapId, { refPoints });
+  };
+  const clearMapRefPoints = async (mapId) => {
+    await patchOneMap(mapId, { refPoints: [] });
+  };
+
+  const saveOneMapPin = async (pin) => {
+    const next = [...mapPins, pin];
+    setMapPins(next);
+    cacheSet('mapPins', next);
+    await queueWrite('mapPins', { kind: 'save', entry: pin });
+  };
+  const deleteOneMapPin = async (pinId) => {
+    const next = mapPins.filter((p) => p.id !== pinId);
+    setMapPins(next);
+    cacheSet('mapPins', next);
+    await queueWrite('mapPins', { kind: 'delete', entryId: pinId });
+  };
+  const patchOneMapPin = async (pinId, patch) => {
+    const next = mapPins.map((p) => (p.id === pinId ? { ...p, ...patch } : p));
+    setMapPins(next);
+    cacheSet('mapPins', next);
+    await queueWrite('mapPins', { kind: 'patch', entryId: pinId, patch });
+  };
+  const addMapPin = async (mapId, x, y, type, note, isPublicChoice) => {
+    const entry = {
+      id: uid(),
+      mapId, x, y, type,
+      note: note.trim(),
+      addedBy: currentMechanic,
+      isPublic: pinTypeDef(type).alwaysPublic || !!isPublicChoice,
+      time: new Date().toISOString(),
+    };
+    await saveOneMapPin(entry);
+  };
+  // Anyone can add a type. Its icon can be changed by whoever added it or an admin;
+  // the built-in icons are admin only.
+  const canEditPinIcon = (key) => isAdmin || (!BUILTIN_PIN_TYPES[key] && !!PIN_TYPES[key] && PIN_TYPES[key].addedBy === currentMechanic);
+  const savePinType = (key, label, image) => {
+    const id = key || 'custom_' + uid();
+    const patch = BUILTIN_PIN_TYPES[id] ? { image }
+      : key ? { image }
+        : { label, image, addedBy: currentMechanic, time: new Date().toISOString() };
+    firebase.database().ref('mapPinTypes/' + id).update(stripUndefined(patch))
+      .catch(() => window.alert("That didn't save. Try again."));
+    if (!key) { setSelectedPinType(id); cacheSet('selectedPinType', id); setShowPinTypePicker(false); }
+    setPinTypeEdit(null);
+  };
+  const deleteMapPin = async (pinId) => {
+    await deleteOneMapPin(pinId);
+  };
+  const setMapPinPublic = async (pinId, isPublic) => {
+    await patchOneMapPin(pinId, { isPublic });
+  };
+  // Employees can delete their own; admin and foreman can delete anyone's.
+  const canManagePin = (pin) => pin.addedBy === currentMechanic || isAdmin || isForeman;
+  // A pin is visible if it's an always-public type, has been made public,
+  // or belongs to the person looking at it.
+  // A pin someone sent you is only ever visible to the person it was sent to, and only until it expires.
+  const shareLive = (x) => !x.expiresAt || x.expiresAt > Date.now();
+  const canSeePin = (pin) => (pin.sharedBy ? pin.addedBy === currentMechanic && shareLive(pin) : (pinTypeDef(pin.type).alwaysPublic || pin.isPublic || pin.addedBy === currentMechanic));
+
+  const saveOneMapLine = async (line) => {
+    const next = [...mapLines, line];
+    setMapLines(next);
+    cacheSet('mapLines', next);
+    await queueWrite('mapLines', { kind: 'save', entry: line });
+  };
+  const deleteOneMapLine = async (lineId) => {
+    const next = mapLines.filter((l) => l.id !== lineId);
+    setMapLines(next);
+    cacheSet('mapLines', next);
+    await queueWrite('mapLines', { kind: 'delete', entryId: lineId });
+  };
+  const patchOneMapLine = async (lineId, patch) => {
+    const next = mapLines.map((l) => (l.id === lineId ? { ...l, ...patch } : l));
+    setMapLines(next);
+    cacheSet('mapLines', next);
+    await queueWrite('mapLines', { kind: 'patch', entryId: lineId, patch });
+  };
+  const addMapLine = async (mapId, points, type, note, isPublicChoice, color, strokeWidth) => {
+    const entry = {
+      id: uid(),
+      mapId, points, type,
+      length: lineLength(points),
+      note: note.trim(),
+      addedBy: currentMechanic,
+      isPublic: LINE_TYPES[type].alwaysPublic || !!isPublicChoice,
+      time: new Date().toISOString(),
+      color: color || null,
+      strokeWidth: strokeWidth || 3,
+    };
+    await saveOneMapLine(entry);
+  };
+  const deleteMapLine = async (lineId) => {
+    await deleteOneMapLine(lineId);
+  };
+  const setMapLinePublic = async (lineId, isPublic) => {
+    await patchOneMapLine(lineId, { isPublic });
+  };
+  const canManageLine = (line) => line.addedBy === currentMechanic || isAdmin || isForeman;
+  const canSeeLine = (line) => (line.sharedBy ? line.addedBy === currentMechanic && shareLive(line) : (LINE_TYPES[line.type].alwaysPublic || line.isPublic || line.addedBy === currentMechanic));
+
+  // Send a pin or line to one employee: they get their own private copy (it carries who sent it
+  // and when it expires), plus a notification. Opening the app shows it to them (see below).
+  const shareExpiry = () => Date.now() + SHARE_DAYS * 24 * 60 * 60 * 1000;
+  const shareMapPin = async (pin, toName) => {
+    const { id: _oldId, ...rest } = pin;
+    await saveOneMapPin({ ...rest, id: uid(), addedBy: toName, isPublic: false, sharedBy: currentMechanic, sharedAt: new Date().toISOString(), expiresAt: shareExpiry(), shareSeen: false });
+    notifyPeople([toName], `📍 ${currentMechanic} sent you a pin`, 'Open Harder to see it on the map.');
+  };
+  const shareMapLine = async (line, toName) => {
+    const { id: _oldId, ...rest } = line;
+    await saveOneMapLine({ ...rest, id: uid(), addedBy: toName, isPublic: false, sharedBy: currentMechanic, sharedAt: new Date().toISOString(), expiresAt: shareExpiry(), shareSeen: false });
+    notifyPeople([toName], `〰️ ${currentMechanic} sent you a line`, 'Open Harder to see it on the map.');
+  };
+  const shareNames = mechanics.filter((m) => m && m !== currentMechanic);
+
+  // Sent things: clear out expired ones (either side's app can do it), and pop up anything new for me.
+  const cleanedShares = useRef(new Set());
+  useEffect(() => {
+    if (!currentMechanic) return;
+    const now = Date.now();
+    mapPins.forEach((p) => {
+      if (p.sharedBy && p.expiresAt && p.expiresAt < now && (p.addedBy === currentMechanic || p.sharedBy === currentMechanic) && !cleanedShares.current.has(p.id)) {
+        cleanedShares.current.add(p.id);
+        deleteOneMapPin(p.id);
+      }
+    });
+    mapLines.forEach((l) => {
+      if (l.sharedBy && l.expiresAt && l.expiresAt < now && (l.addedBy === currentMechanic || l.sharedBy === currentMechanic) && !cleanedShares.current.has(l.id)) {
+        cleanedShares.current.add(l.id);
+        deleteOneMapLine(l.id);
+      }
+    });
+  }, [mapPins, mapLines, currentMechanic]);
+  useEffect(() => {
+    if (!currentMechanic || window.__viewAs) return;
+    const isNew = (x) => x.sharedBy && x.addedBy === currentMechanic && !x.shareSeen && shareLive(x);
+    const pin = mapPins.find(isNew);
+    const line = pin ? null : mapLines.find(isNew);
+    const item = pin || line;
+    if (!item) return;
+    const what = pin ? 'pin' : 'line';
+    showShareArrived(item, what, () => {
+      if (pin) patchOneMapPin(item.id, { shareSeen: true }); else patchOneMapLine(item.id, { shareSeen: true });
+      setSelectedMapId(item.mapId);
+      setScreen('maps');
+      if (pin) setViewingPinId(item.id); else setViewingLineId(item.id);
+    }, () => {
+      if (pin) patchOneMapPin(item.id, { shareSeen: true }); else patchOneMapLine(item.id, { shareSeen: true });
+    });
+  }, [mapPins, mapLines, currentMechanic]);
+
+  const saveOneMachineTrack = async (track) => {
+    const next = [...machineTracks, track];
+    setMachineTracks(next);
+    cacheSet('machineTracks', next);
+    await queueWrite('machineTracks', { kind: 'save', entry: track });
+  };
+  const patchOneMachineTrack = async (trackId, patch) => {
+    const next = machineTracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t));
+    setMachineTracks(next);
+    cacheSet('machineTracks', next);
+    await queueWrite('machineTracks', { kind: 'patch', entryId: trackId, patch });
+  };
+
+  // Starts a track session the moment someone clocks into one of the five
+  // production machine types (see TRACK_ELIGIBLE_TYPES) — called only from
+  // startProductionShift, gated by machine type there. Driver logs (winch
+  // trucks) never call this; a truck is a vehicle, not a "working a block"
+  // activity, even though it still shows a live icon on the Highway Map.
+  const startMachineTrack = async (sourceType, shiftId, machine, employee) => {
+    if (!machine) return; // nothing assigned — nothing to track
+    const entry = {
+      id: shiftId, // same id as the shift, so any device can find this track again (see closeOpenTrackForShift)
+      sourceType, // currently always 'productionShift'
+      shiftId,
+      machine,
+      employee,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      points: [], // [{lat, lng, time}] — populated by pollSamsaraLocation once it's implemented
+    };
+    await saveOneMachineTrack(entry);
+  };
+  const endMachineTrack = async (sourceType, shiftId) => {
+    const endedAt = new Date().toISOString();
+    const track = machineTracks.find((t) => t.sourceType === sourceType && t.shiftId === shiftId && !t.endedAt);
+    if (track) {
+      await patchOneMachineTrack(track.id, { endedAt });
+      return;
+    }
+    // Only admins keep the track list loaded, so on everyone else's device the
+    // track usually isn't in memory — close it by its shift id instead.
+    await closeOpenTrackForShift(shiftId, endedAt);
+  };
+  // The polling interval below is created once and keeps running across
+  // renders, so it must read the LATEST tracks from a ref. Reading the
+  // machineTracks captured when the interval started meant each new point
+  // was appended to an old copy of the list and overwrote the newer points,
+  // leaving trails with only a couple of far-apart points.
+  const machineTracksRef = useRef(machineTracks);
+  machineTracksRef.current = machineTracks;
+  const appendTrackPoint = async (trackId, lat, lng) => {
+    const track = machineTracksRef.current.find((t) => t.id === trackId);
+    if (!track) return;
+    const pts = track.points || [];
+    const last = pts[pts.length - 1];
+    // Skip if the machine hasn't moved (keeps parked machines from bloating the trail)
+    if (last && haversineMeters(last.lat, last.lng, lat, lng) < 4) return;
+    const updated = [...pts, { lat, lng, time: new Date().toISOString() }];
+    // Keep the ref current right away so the next poll builds on this point
+    machineTracksRef.current = machineTracksRef.current.map((t) => (t.id === trackId ? { ...t, points: updated } : t));
+    await patchOneMachineTrack(trackId, { points: updated });
+  };
+
+  // Calls our Cloud Run backend (never Samsara directly — the token can't
+  // live in client-side code), which proxies a read-only request to
+  // Samsara for every vehicle's current position in one call. Cached for a
+  // few seconds so several open tracks polling around the same moment
+  // share one Samsara call instead of one each.
+  const samsaraCacheRef = useRef({ time: 0, positions: null });
+  const fetchAllSamsaraPositions = async () => {
+    if (isLowData()) return []; // low data mode: no Samsara calls
+    const cache = samsaraCacheRef.current;
+    if (cache.positions && Date.now() - cache.time < 4000) return cache.positions;
+    try {
+      const res = await fetch(CLOUD_FUNCTION_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: APP_SECRET, mode: 'samsaraLocations' }),
+      });
+      if (!res.ok) return cache.positions || [];
+      const data = await res.json();
+      const positions = data.positions || [];
+      samsaraCacheRef.current = { time: Date.now(), positions };
+      return positions;
+    } catch (e) {
+      return cache.positions || []; // offline or the call failed — just skip this cycle
+    }
+  };
+  const pollSamsaraLocation = async (machine) => {
+    const positions = await fetchAllSamsaraPositions();
+    const match = positions.find((p) => p.name === machine);
+    return match ? { lat: match.lat, lng: match.lng } : null;
+  };
+
+  // Machine tracks are recorded ONLY by the Cloud Run job (every 10 minutes, from
+  // Samsara's full GPS history). The app used to also write its own points
+  // here, but it saved its whole local copy of the list, which overwrote the
+  // detailed points the server had recorded and brought back the straight
+  // lines. The app now just displays tracks; it never writes track points.
+
+  // Live fleet icons on the Highway Map (and any georeferenced internal
+  // map, once it has reference points) show every machine's current
+  // position regardless of who (if anyone) is clocked into it — this is
+  // deliberately separate from the track-recording poll above, which only
+  // runs for open shifts. Only polls while one of those screens is open.
+  useEffect(() => {
+    if (screen !== 'highwayMap' && screen !== 'maps') return;
+    let cancelled = false;
+    const poll = async () => {
+      const positions = await fetchAllSamsaraPositions();
+      if (!cancelled) setLiveFleetPositions(positions);
+    };
+    poll();
+    const interval = setInterval(poll, 5000);
+    return () => { cancelled = true; clearInterval(interval); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
+  // The device's own "you are here" position — a continuous watch (not a
+  // one-shot request) so the dot actually tracks movement while either map
+  // screen is open, same as the machine positions above. Silently does
+  // nothing if location access isn't available or gets denied, rather than
+  // interrupting the person with an error — the map still works fine
+  // without it, this is just an extra layer on top.
+  useEffect(() => {
+    if (screen !== 'highwayMap' && screen !== 'maps') return;
+    if (!navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => setMyLiveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude, heading: pos.coords.heading, speed: pos.coords.speed }),
+      () => {}, // denied or unavailable — just leave the marker off, no error shown
+      { enableHighAccuracy: true, maximumAge: 0 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [screen]);
+
+  // Personal tracking's own independent GPS watch — deliberately NOT tied
+  // to the blue-dot watcher above, which only runs on the two map screens
+  // to save battery when nobody's looking at a map. Once someone's
+  // actively turned tracking on, that's an explicit choice to keep
+  // recording regardless of which screen they're on — checking a work
+  // order or clocking someone in shouldn't silently pause the walk.
+  useEffect(() => {
+    if (!personalTrackingOn) return;
+    if (!navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const point = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setPersonalTrackPoints((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.lat === point.lat && last.lng === point.lng) return prev;
+          return [...prev, point];
+        });
+      },
+      () => {},
+      { enableHighAccuracy: true, maximumAge: 0 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [personalTrackingOn]);
+
+  // Written to the device's own storage every time either changes — not
+  // just when the walk is finished — so a walk in progress, and the fact
+  // that tracking is even on, both survive the app being closed or killed
+  // mid-walk rather than only existing in memory until then.
+  useEffect(() => {
+    cacheSet('personalTrackingOn', personalTrackingOn);
+  }, [personalTrackingOn]);
+  useEffect(() => {
+    cacheSet('personalTrackPoints', personalTrackPoints);
+  }, [personalTrackPoints]);
+
+  const saveOneHighwayLocation = async (loc) => {
+    const next = [...highwayLocations, loc];
+    setHighwayLocations(next);
+    cacheSet('highwayLocations', next);
+    await queueWrite('highwayLocations', { kind: 'save', entry: loc });
+  };
+  const deleteOneHighwayLocation = async (locationId) => {
+    const next = highwayLocations.filter((l) => l.id !== locationId);
+    setHighwayLocations(next);
+    cacheSet('highwayLocations', next);
+    await queueWrite('highwayLocations', { kind: 'delete', entryId: locationId });
+  };
+  const addHighwayLocation = async (name, lat, lng) => {
+    const entry = { id: uid(), name: name.trim(), lat, lng, addedBy: currentMechanic, time: new Date().toISOString() };
+    await saveOneHighwayLocation(entry);
+  };
+  const deleteHighwayLocation = async (locationId) => {
+    await deleteOneHighwayLocation(locationId);
+  };
+
+  const saveOneHighwayLine = async (line) => {
+    const next = [...highwayLines, line];
+    setHighwayLines(next);
+    cacheSet('highwayLines', next);
+    await queueWrite('highwayLines', { kind: 'save', entry: line });
+  };
+  const deleteOneHighwayLine = async (lineId) => {
+    const next = highwayLines.filter((l) => l.id !== lineId);
+    setHighwayLines(next);
+    cacheSet('highwayLines', next);
+    await queueWrite('highwayLines', { kind: 'delete', entryId: lineId });
+  };
+  const patchOneHighwayLine = async (lineId, patch) => {
+    const next = highwayLines.map((l) => (l.id === lineId ? { ...l, ...patch } : l));
+    setHighwayLines(next);
+    cacheSet('highwayLines', next);
+    await queueWrite('highwayLines', { kind: 'patch', entryId: lineId, patch });
+  };
+  const addHighwayLine = async (points, type, note, isPublicChoice, color, strokeWidth) => {
+    const entry = {
+      id: uid(),
+      points, type,
+      note: note.trim(),
+      addedBy: currentMechanic,
+      isPublic: LINE_TYPES[type].alwaysPublic || !!isPublicChoice,
+      time: new Date().toISOString(),
+      color: color || null,
+      strokeWidth: strokeWidth || 3,
+    };
+    await saveOneHighwayLine(entry);
+  };
+  const deleteHighwayLine = async (lineId) => {
+    await deleteOneHighwayLine(lineId);
+  };
+  const setHighwayLinePublic = async (lineId, isPublic) => {
+    await patchOneHighwayLine(lineId, { isPublic });
+  };
+  const canManageHighwayLine = (line) => line.addedBy === currentMechanic || isAdmin || isForeman;
+  const canSeeHighwayLine = (line) => LINE_TYPES[line.type].alwaysPublic || line.isPublic || line.addedBy === currentMechanic;
+
+
+  // The most recent inspection that covered a given unit, used both for the
+  // "block starting a log without one" check and the "24 hours has passed
+  // mid-shift" warning — Alberta's rule is a strict rolling 24 hours from
+  // the time recorded, not "once per calendar day".
+  const latestInspectionFor = (unitName, driverName) => {
+    const covering = preTripInspections.filter((insp) =>
+      insp.driver === driverName && (insp.units || []).some((u) => u.unitName === unitName)
+    );
+    if (covering.length === 0) return null;
+    return covering.sort((a, b) => b.time.localeCompare(a.time))[0];
+  };
+  const hasValidInspection = (unitName, driverName) => {
+    const latest = latestInspectionFor(unitName, driverName);
+    if (!latest) return false;
+    return Date.now() - new Date(latest.time).getTime() < 24 * 60 * 60 * 1000;
+  };
+  // Hours left before the inspection actually expires — null if there's no
+  // valid one at all. Used to nudge him to redo it at the start of a shift
+  // rather than waiting to interrupt him mid-drive later.
+  const hoursUntilInspectionExpires = (unitName, driverName) => {
+    const latest = latestInspectionFor(unitName, driverName);
+    if (!latest) return null;
+    const elapsed = Date.now() - new Date(latest.time).getTime();
+    const remaining = 24 * 60 * 60 * 1000 - elapsed;
+    return remaining / 1000 / 60 / 60;
+  };
+
+  const submitPreTripInspection = async (unitsData, signature) => {
+    const now = new Date().toISOString();
+    const record = { id: uid(), driver: currentMechanic, time: now, units: unitsData, signature, signedAt: now };
+    await saveOneInspection(record);
+    // Remember any plate that was typed or changed so it comes up next time (and shows on the log).
+    for (const u of unitsData) {
+      const plate = (u.plate || '').trim().toUpperCase();
+      if (plate && plate !== ((unitPlates || {})[slugForUnit(u.unitName || '')] || '')) {
+        // Saved in the background: it goes straight to the server, so on a weak signal it must not hold up Submit.
+        saveUnitPlate(u.unitName, plate).catch(() => { /* the inspection itself is already saved */ });
+      }
+    }
+
+    // One work order per unit that had any deficiencies — every item found
+    // on that unit, minor or major, goes into its own work order tagged to
+    // that specific unit, exactly as needed for the paperwork.
+    const newOrders = [];
+    for (const u of unitsData) {
+      const deficient = u.items.filter((item) => item.status === 'deficiency');
+      if (deficient.length === 0) continue;
+      if (!units.includes(u.unitName)) {
+        await persistMeta(mechanics, [...units, u.unitName]);
+      }
+      const lines = deficient.map((item) => `${item.severity === 'major' ? '🔴 MAJOR' : '🟡 Minor'} — ${item.label}${item.note ? ': ' + item.note : ''}`);
+      const description = await buildLocalizedField(`⚠ Pre-trip deficiencies (${fmtDate(now)}):\n${lines.join('\n')}`, lang, 3000);
+      newOrders.push({
+        id: uid(),
+        unit: u.unitName,
+        description,
+        workedOnBy: [],
+        hours: '',
+        dueDate: '',
+        dateCreated: localDateStr(),
+        status: 'Open',
+        notes: [],
+        createdBy: currentMechanic,
+        media: deficient.flatMap((item) => item.photos || []),
+      });
+    }
+    if (newOrders.length > 0) {
+      await bulkSaveOrders(newOrders);
+    }
+  };
+
+  const openDriverLog = driverLogs.find((l) => l.driver === currentMechanic && !l.end);
+
+  // Flags — never overrides — a mismatch between a winch driver's actual
+  // paid hours for the day and what their HOS log book shows as on-duty
+  // time. Paid hours always come straight from the real clock-in/out, no
+  // exceptions, even on a day where they also worked a different job
+  // before or after driving. This only warns if the log book shows MORE
+  // on-duty time than what's on the timesheet — the concerning direction,
+  // since that could mean on-duty time went unpaid. The timesheet
+  // legitimately exceeding the log book is normal and expected whenever
+  // other work happened that same day, so that direction is never flagged.
+  const checkLogBookMismatch = async (driverName, dateStr, logForDay) => {
+    const dayEntries = timesheets.filter((t) => t.mechanic === driverName && t.date === dateStr);
+    if (dayEntries.length === 0) return; // nothing on the timesheet yet for this day to compare against
+    if (!logForDay) {
+      await Promise.all(dayEntries.map((e) => patchOneTimesheetEntry(e.id, { logBookMismatchHours: null })));
+      return;
+    }
+    const totals = computeDutyDurations(logForDay.statusChanges, logForDay.end);
+    const onDutyHours = Math.round((totals.driving + totals.onDuty) * 2) / 2;
+    const paidHours = dayEntries.reduce((sum, e) => sum + entryHours(e), 0);
+    const mismatch = onDutyHours > paidHours ? Math.round((onDutyHours - paidHours) * 2) / 2 : null;
+    // Flag on just the first entry for the day — the warning is about the
+    // day as a whole, not any one specific clock-in/out within it.
+    await patchOneTimesheetEntry(dayEntries[0].id, { logBookMismatchHours: mismatch });
+  };
+
+  // Taps are ignored while a status change is still waiting on the phone's
+  // location (a few seconds at most), so two quick taps can't overwrite each other.
+  const driverLogBusyRef = useRef(false);
+  const myHomeTerminal = (driverHomeTerminals || {})[slugForMechanic(currentMechanic)] || DEFAULT_HOME_TERMINAL;
+  // Changing either one also updates the log that's open right now; closed logs keep what they had.
+  const saveMyHomeTerminal = async (value) => {
+    const v = (value || '').trim();
+    try {
+      await saveDriverHomeTerminal(currentMechanic, v);
+      if (openDriverLog) await patchOneDriverLog(openDriverLog.id, { homeTerminal: v || DEFAULT_HOME_TERMINAL });
+    } catch (e) { alert("Couldn't save — check your signal and try again."); }
+  };
+  const savePlateForUnit = async (unitName, value) => {
+    const v = (value || '').trim().toUpperCase();
+    if (!unitName) return;
+    try {
+      await saveUnitPlate(unitName, v);
+      if (openDriverLog && (openDriverLog.unit || '') === unitName) await patchOneDriverLog(openDriverLog.id, { plate: v });
+    } catch (e) { alert("Couldn't save — check your signal and try again."); }
+  };
+  // Where a log entry happened: the TRUCK's own Samsara GPS first (matched by
+  // unit number, and only if its last GPS reading is under 24 hours old — a parked truck
+  // reports rarely, but it also hasn't moved).
+  // If Samsara has nothing for that truck, fall back to the driver's phone.
+  const getLogLocation = async (unitName) => {
+    if (unitName) {
+      try {
+        const positions = await Promise.race([fetchAllSamsaraPositions(), new Promise((r) => setTimeout(() => r([]), 5000))]);
+        const want = String(unitName).trim().toLowerCase();
+        const m = (positions || []).find((p) => String(p.name || '').trim().toLowerCase() === want);
+        const age = m && m.time ? Date.now() - new Date(m.time).getTime() : Infinity;
+        if (m && typeof m.lat === 'number' && typeof m.lng === 'number' && age < 24 * 3600 * 1000) {
+          return await addPlaceName({ lat: Math.round(m.lat * 1e5) / 1e5, lng: Math.round(m.lng * 1e5) / 1e5, src: 'samsara' });
+        }
+      } catch (e) { /* fall through to the phone */ }
+    }
+    return getPhoneLocation();
+  };
+  const startDriverLog = async (odometerStart, unit) => {
+    if (driverLogBusyRef.current) return;
+    driverLogBusyRef.current = true;
+    try {
+    // One log per day: if he already closed a log that started today, reopen it
+    // instead of starting a second one.
+    const todayStr = localDateStr(new Date());
+    const earlier = (driverLogs || [])
+      .filter((l) => l.driver === currentMechanic && l.end && localDateStr(new Date(l.start)) === todayStr)
+      .sort((a, b) => new Date(b.start) - new Date(a.start))[0];
+    if (earlier) {
+      if (!confirm("You already have a log for today. Continue it?\n\nYour Off Duty at the end will be changed to On Duty, and you'll sign again when you finish for good.")) return;
+      const loc2 = await getLogLocation(unit || earlier.unit);
+      const changes = [...(earlier.statusChanges || [])].sort((a, b) => new Date(a.time) - new Date(b.time));
+      const closeIdx = changes.length - 1;
+      const closing = changes[closeIdx];
+      let nextChanges;
+      if (closing && closing.status === 'off' && closeIdx > 0) {
+        const before = changes[closeIdx - 1];
+        if (before.status === 'onDuty') nextChanges = changes.slice(0, closeIdx); // that On Duty just keeps running
+        else nextChanges = [...changes.slice(0, closeIdx), { ...closing, status: 'onDuty', note: 'Continuing shift', ...(loc2 ? { loc: loc2 } : {}) }];
+      } else {
+        nextChanges = [...changes, { id: uid(), status: 'onDuty', time: earlier.end, note: 'Continuing shift', ...(loc2 ? { loc: loc2 } : {}) }];
+      }
+      const patch = { end: null, odometerEnd: '', signature: null, signedAt: null, statusChanges: nextChanges };
+      if (unit && unit !== earlier.unit) { patch.unit = unit; patch.plate = (unitPlates || {})[slugForUnit(unit)] || ''; }
+      await patchOneDriverLog(earlier.id, patch);
+      await checkLogBookMismatch(currentMechanic, todayStr, { ...earlier, ...patch });
+      return;
+    }
+    const loc = await getLogLocation(unit);
+    const now = new Date().toISOString();
+    const entry = {
+      id: uid(),
+      driver: currentMechanic,
+      unit: unit || '',
+      plate: (unitPlates || {})[slugForUnit(unit || '')] || '',
+      homeTerminal: myHomeTerminal,
+      start: now,
+      end: null,
+      odometerStart: odometerStart || '',
+      odometerEnd: '',
+      statusChanges: [{ id: uid(), status: 'off', time: now, note: 'Starting shift', ...(loc ? { loc } : {}) }],
+      signature: null,
+      signedAt: null,
+    };
+    await saveOneDriverLog(entry);
+    await checkLogBookMismatch(currentMechanic, localDateStr(new Date(now)), entry);
+    } finally { driverLogBusyRef.current = false; }
+  };
+
+  const addDriverStatusChange = async (status, note) => {
+    if (!openDriverLog) return;
+    if (driverLogBusyRef.current) return;
+    driverLogBusyRef.current = true;
+    try {
+    // Driving entries don't carry a location — every other status does.
+    const loc = status === 'driving' ? null : await getLogLocation(openDriverLog.unit);
+    const change = { id: uid(), status, time: new Date().toISOString(), note: note || '', ...(loc ? { loc } : {}) };
+    const nextChanges = [...(openDriverLog.statusChanges || []), change];
+    await patchOneDriverLog(openDriverLog.id, { statusChanges: nextChanges });
+    await checkLogBookMismatch(currentMechanic, localDateStr(new Date(openDriverLog.start)), { ...openDriverLog, statusChanges: nextChanges });
+    } finally { driverLogBusyRef.current = false; }
+  };
+
+  const endDriverLog = async (odometerEnd, signature, endIso) => {
+    if (!openDriverLog) return;
+    // endIso lets the driver back-date the close when they forgot to end
+    // their log — validated so it can't land before the log's last entry
+    // or in the future.
+    if (endIso) {
+      const lastChange = (openDriverLog.statusChanges || []).reduce((mx, c) => Math.max(mx, new Date(c.time).getTime()), new Date(openDriverLog.start).getTime());
+      const endMs = new Date(endIso).getTime();
+      if (isNaN(endMs) || endMs < lastChange) { alert("The finish time can't be before your last log entry (" + fmtDate(new Date(lastChange).toISOString()) + ' ' + fmtTime(new Date(lastChange).toISOString()) + ').'); return false; }
+      if (endMs > Date.now() + 60000) { alert("That time hasn't happened yet."); return false; }
+    }
+    if (driverLogBusyRef.current) return false;
+    driverLogBusyRef.current = true;
+    try {
+    const now = endIso || new Date().toISOString();
+    // Only stamp where the phone is if the log is closing right now (or within
+    // 10 minutes of now) — a back-dated close would show the wrong place.
+    const closingNow = !endIso || Math.abs(Date.now() - new Date(endIso).getTime()) < 10 * 60 * 1000;
+    const loc = closingNow ? await getLogLocation(openDriverLog.unit) : null;
+    const finalStatus = { id: uid(), status: 'off', time: now, note: 'Ending shift', ...(loc ? { loc } : {}) };
+    const nextChanges = [...(openDriverLog.statusChanges || []), finalStatus];
+    await patchOneDriverLog(openDriverLog.id, {
+      end: now,
+      odometerEnd: odometerEnd || '',
+      signature,
+      signedAt: new Date().toISOString(),
+      statusChanges: nextChanges,
+    });
+    await checkLogBookMismatch(currentMechanic, localDateStr(new Date(openDriverLog.start)), { ...openDriverLog, end: now, statusChanges: nextChanges });
+    return true;
+    } finally { driverLogBusyRef.current = false; }
+  };
+
+  // Fills in any of the last 14 calendar days that have no log at all, as a
+  // full day of Off Duty, all signed with the same one signature — for
+  // catching up after a stretch with no driving, so the required 14 days
+  // on hand are never actually missing entries.
+  const backfillOffDutyDriverLogs = async (dates, signature) => {
+    const now = new Date().toISOString();
+    const entries = dates.map((dateStr) => {
+      const dayStart = new Date(dateStr + 'T00:00:00');
+      return {
+        id: uid(),
+        driver: currentMechanic,
+        start: dayStart.toISOString(),
+        end: new Date(dayStart.getTime() + 24 * 60 * 60 * 1000 - 1000).toISOString(),
+        odometerStart: '',
+        odometerEnd: '',
+        statusChanges: [{ id: uid(), status: 'off', time: dayStart.toISOString(), note: 'Off duty — did not drive' }],
+        signature,
+        signedAt: now,
+      };
+    });
+    await bulkSaveDriverLogs(entries);
+    await Promise.all(entries.map((e) => checkLogBookMismatch(currentMechanic, localDateStr(new Date(e.start)), e)));
+  };
+
+  // Admin-side editing — always available, even on an approved log, per
+  // how this was specifically asked for (unlike Timesheets, where approval
+  // is closer to a soft lock).
+  const updateDriverLog = async (logId, patch) => {
+    flagDriverLogDayChanged(logId);
+    await patchOneDriverLog(logId, patch);
+    const log = driverLogs.find((l) => l.id === logId);
+    if (log) await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, ...patch });
+  };
+  // Admin closes someone's forgotten-open log at the real finish time.
+  const adminCloseDriverLog = async (log, endIso) => {
+    const lastChange = (log.statusChanges || []).reduce((mx, c) => Math.max(mx, new Date(c.time).getTime()), new Date(log.start).getTime());
+    const endMs = new Date(endIso).getTime();
+    if (isNaN(endMs)) { alert('Pick a valid date and time.'); return false; }
+    if (endMs > Date.now() + 60000) { alert("That time hasn't happened yet."); return false; }
+    if (endMs <= new Date(log.start).getTime()) { alert("That's before the log even started."); return false; }
+    let kept = log.statusChanges || [];
+    if (endMs < lastChange) {
+      const later = kept.filter((c) => new Date(c.time).getTime() > endMs);
+      const lines = later.map((c) => '• ' + fmtDate(c.time) + ' ' + fmtTime(c.time) + ' — ' + (DUTY_STATUS_LABELS[c.status] || c.status)).join('\n');
+      if (!confirm('The log has ' + later.length + ' entr' + (later.length === 1 ? 'y' : 'ies') + ' after that time:\n' + lines + '\n\nClose the log there and remove ' + (later.length === 1 ? 'it' : 'them') + '?')) return false;
+      kept = kept.filter((c) => new Date(c.time).getTime() <= endMs);
+    }
+    const finalStatus = { id: uid(), status: 'off', time: endIso, note: 'Closed by admin' };
+    await updateDriverLog(log.id, { end: endIso, statusChanges: [...kept, finalStatus] });
+    setEditingDriverLogId(null);
+    return true;
+  };
+  // Splits a log that ran too long into two: everything BEFORE the chosen
+  // entry stays in this log (closed at its last entry), and the chosen entry
+  // and everything after moves to a brand-new log that starts Off Duty at
+  // the beginning of that entry's day.
+  const adminSplitDriverLog = async (log, changeId) => {
+    const sorted = [...(log.statusChanges || [])].sort((a, b) => new Date(a.time) - new Date(b.time));
+    const idx = sorted.findIndex((c) => c.id === changeId);
+    if (idx < 1) { alert("There has to be at least one entry before the split point."); return false; }
+    const before = sorted.slice(0, idx);
+    const after = sorted.slice(idx);
+    const lastBefore = before[before.length - 1];
+    const endA = new Date(lastBefore.time);
+    const splitAt = new Date(after[0].time);
+    const dayStart = new Date(splitAt); dayStart.setHours(0, 0, 0, 0);
+    const startB = new Date(Math.max(dayStart.getTime(), endA.getTime()));
+    const label = (c) => fmtDate(c.time) + ' ' + fmtTime(c.time);
+    if (!confirm('Split this log?\n\nLog 1: ' + fmtDate(log.start) + ' → closes at ' + label(lastBefore) + ' (' + before.length + ' entries)\nLog 2: starts ' + label({ time: startB.toISOString() }) + ' Off Duty, then ' + after.length + ' entries from ' + label(after[0]) + (log.end ? '' : ' (still open)') + '\n\nContinue?')) return false;
+    const changesA = lastBefore.status === 'off' ? before : [...before, { id: uid(), status: 'off', time: endA.toISOString(), note: 'Closed — log split' }];
+    const logB = {
+      id: uid(),
+      driver: log.driver,
+      unit: log.unit || '',
+      start: startB.toISOString(),
+      end: log.end || null,
+      odometerStart: '',
+      odometerEnd: log.end ? (log.odometerEnd || '') : '',
+      statusChanges: [{ id: uid(), status: 'off', time: startB.toISOString(), note: 'Off duty — carried over' }, ...after],
+      signature: log.end ? (log.signature || null) : null,
+      signedAt: log.end ? (log.signedAt || null) : null,
+    };
+    const patchA = { end: endA.toISOString(), statusChanges: changesA, odometerEnd: '' };
+    const next = [...driverLogs.map((l) => (l.id === log.id ? { ...l, ...patchA } : l)), logB];
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    await queueWrite('driverLogs', { kind: 'patch', entryId: log.id, patch: patchA });
+    await queueWrite('driverLogs', { kind: 'save', entry: logB });
+    setEditingDriverLogId(null);
+    return true;
+  };
+  // One-time clean-up for OLD logs that were closed with no ending odometer
+  // (new logs now get theirs from Samsara). For each such log, take the START
+  // odometer of the next log — same truck if the log has one on record, else the
+  // same driver — and use it as this log's end. Never touches a log that already
+  // has an ending odometer, and skips anything that would make the end lower
+  // than the start. Filled-in values are flagged so they read as "from next
+  // log's start" rather than as something recorded at the time.
+  const missingEndOdometerFixes = () => {
+    const num = (v) => { const n = parseFloat(v); return isNaN(n) ? null : n; };
+    const sorted = driverLogs.slice().sort((a, b) => new Date(a.start) - new Date(b.start));
+    const fixes = [];
+    sorted.forEach((log) => {
+      if (new Date(log.start) >= END_ODOMETER_FILL_CUTOFF) return; // only OLD logs — newer ones get theirs from Samsara
+      if (!log.end || (log.odometerEnd !== undefined && log.odometerEnd !== null && String(log.odometerEnd).trim() !== '')) return;
+      const startOdo = num(log.odometerStart);
+      const later = sorted.filter((o) => o.id !== log.id && new Date(o.start) > new Date(log.start) && num(o.odometerStart) != null);
+      const sameTruck = log.unit ? later.find((o) => o.unit === log.unit) : null;
+      const next = sameTruck || later.find((o) => o.driver === log.driver);
+      if (!next) return;
+      const endOdo = num(next.odometerStart);
+      if (startOdo != null && endOdo < startOdo) return;
+      fixes.push({ log, endOdo, next, basis: sameTruck ? 'same truck' : 'same driver' });
+    });
+    return fixes;
+  };
+  // Runs by itself (admin sessions only) once the live logs have loaded: fills the
+  // old blanks in one go, no buttons. Safe to repeat — a log that has been filled
+  // no longer counts as missing, so a second run finds nothing to change.
+  useEffect(() => {
+    if (!isAdmin || !driverLogsLive || !isOnline) return;
+    const fixes = missingEndOdometerFixes();
+    if (fixes.length === 0) return;
+    const patchById = {};
+    fixes.forEach((f) => { patchById[f.log.id] = { odometerEnd: String(f.endOdo), odometerEndFromNextLog: true }; });
+    const next = driverLogs.map((l) => (patchById[l.id] ? { ...l, ...patchById[l.id] } : l));
+    setDriverLogs(next);
+    cacheSet('driverLogs', next);
+    Object.keys(patchById).forEach((id) => { queueWrite('driverLogs', { kind: 'patch', entryId: id, patch: patchById[id] }); });
+  }, [isAdmin, driverLogsLive, isOnline, driverLogs.length]);
+  const deleteDriverLog = async (logId) => {
+    const log = driverLogs.find((l) => l.id === logId);
+    flagDriverLogDayChanged(logId);
+    await deleteOneDriverLog(logId);
+    setEditingDriverLogId(null);
+    if (log) await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), null);
+  };
+  // Removes every log on file for a driver entirely — for cleaning up
+  // test data, or someone who's genuinely gone and shouldn't keep
+  // showing up in the Log Book. Documents are shared company-wide (they
+  // belong to the truck, not the individual), so this only ever touches
+  // logs, never documents.
+  const removeDriverEntirely = async (driverName) => {
+    const logsToRemove = driverLogs.filter((l) => l.driver === driverName);
+    await Promise.all(logsToRemove.map((l) => deleteOneDriverLog(l.id)));
+  };
+  // For a status change that was genuinely missed in the moment — a real
+  // break he took but forgot to log — admin needs to backfill it with
+  // whatever time it actually happened, not "now".
+  const addMissedStatusChange = async (logId, status, time, note) => {
+    const change = { id: uid(), status, time: new Date(time).toISOString(), note: note || '' };
+    const log = driverLogs.find((l) => l.id === logId);
+    if (!log) return;
+    flagDriverLogDayChanged(logId);
+    const nextChanges = [...(log.statusChanges || []), change].sort((a, b) => new Date(a.time) - new Date(b.time));
+    await patchOneDriverLog(logId, { statusChanges: nextChanges });
+    await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, statusChanges: nextChanges });
+  };
+  const updateDriverStatusChange = async (logId, changeId, patch) => {
+    const log = driverLogs.find((l) => l.id === logId);
+    if (!log) return;
+    flagDriverLogDayChanged(logId);
+    // The closing Off Duty ("Ending shift") and the log's end are one moment —
+    // moving one moves the other, so the log can't end on a different day than its last entry.
+    const oldSorted = [...(log.statusChanges || [])].sort((a, b) => new Date(a.time) - new Date(b.time));
+    const lastOld = oldSorted[oldSorted.length - 1];
+    const wasClosing = !!(log.end && lastOld && lastOld.id === changeId && oldSorted.length > 1 && (lastOld.note === 'Ending shift' || Math.abs(new Date(lastOld.time) - new Date(log.end)) <= 60000));
+    const nextChanges = (log.statusChanges || [])
+      .map((c) => (c.id === changeId ? { ...c, ...patch } : c))
+      .sort((a, b) => new Date(a.time) - new Date(b.time));
+    const logPatch = { statusChanges: nextChanges };
+    if (wasClosing && patch.time && nextChanges[nextChanges.length - 1].id === changeId) logPatch.end = new Date(patch.time).toISOString();
+    await patchOneDriverLog(logId, logPatch);
+    await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, ...logPatch });
+  };
+  const removeDriverStatusChange = async (logId, changeId) => {
+    const log = driverLogs.find((l) => l.id === logId);
+    if (!log) return;
+    flagDriverLogDayChanged(logId);
+    const nextChanges = (log.statusChanges || []).filter((c) => c.id !== changeId);
+    await patchOneDriverLog(logId, { statusChanges: nextChanges });
+    await checkLogBookMismatch(log.driver, localDateStr(new Date(log.start)), { ...log, statusChanges: nextChanges });
+  };
+
+  // ---- Camp iPad: sign-out bar and automatic sign-out ----
+  // 2 minutes with no touch signs the person out; once they've clocked in or
+  // out it drops to 20 seconds, so the tablet is free for the next person.
+  const campClockKey = currentMechanic ? [productionShifts.some((x) => x.employee === currentMechanic && !x.end), !!openDriverLog, timesheets.filter((e) => e.mechanic === currentMechanic && !e.clockOut).length].join('|') : '';
+  const campStateRef = useRef({ user: null, key: '', since: 0, quick: false });
+  useEffect(() => {
+    const st = campStateRef.current;
+    if (st.user !== currentMechanic) { campStateRef.current = { user: currentMechanic, key: campClockKey, since: Date.now(), quick: false }; return; }
+    if (st.key !== campClockKey) {
+      st.key = campClockKey;
+      if (Date.now() - st.since > 1500) st.quick = true; // a real clock in / out, not data still loading
+    }
+  }, [currentMechanic, campClockKey]);
+  useEffect(() => {
+    if (!currentMechanic || !isCampIpad() || window.__viewAs) return undefined;
+    let last = Date.now();
+    let leaving = false;
+    const signOutNow = async () => {
+      if (leaving) return;
+      leaving = true;
+      try { localStorage.removeItem('sessionMechanic'); localStorage.removeItem('sessionLastActive'); } catch (e) { /* ignore */ }
+      try { await firebase.auth().signOut(); } catch (e) { /* ignore */ }
+      window.location.reload(); // clean slate for the next person
+    };
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px calc(10px + env(safe-area-inset-bottom));background:#1B1F19;border-top:2px solid #7FA37F;color:#E8E6DF;font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;';
+    const label = document.createElement('span');
+    const btn = document.createElement('button');
+    btn.textContent = 'Done — sign out';
+    btn.style.cssText = 'flex-shrink:0;font-family:inherit;background:#7FA37F;color:#1B1F19;font-weight:700;border:none;border-radius:10px;padding:12px 18px;font-size:15px;text-transform:uppercase;letter-spacing:0.04em;';
+    btn.addEventListener('click', (e) => { e.stopPropagation(); signOutNow(); });
+    bar.appendChild(label); bar.appendChild(btn);
+    document.body.appendChild(bar);
+    const prevPad = document.body.style.paddingBottom;
+    document.body.style.paddingBottom = '70px';
+    const touch = () => { last = Date.now(); };
+    const evs = ['pointerdown', 'keydown', 'touchstart', 'scroll', 'input'];
+    evs.forEach((ev) => document.addEventListener(ev, touch, true));
+    const tick = () => {
+      const limit = campStateRef.current.quick ? 20 : 120;
+      const left = Math.ceil(limit - (Date.now() - last) / 1000);
+      const quick = campStateRef.current.quick;
+      label.textContent = '🏕️ ' + currentMechanic + (left <= 30
+        ? (quick ? ' — saved. Signing out in ' : ' — signing out in ') + Math.max(left, 0) + 's (touch the screen to stay)'
+        : ' — signed in on the camp iPad');
+      if (left <= 0) signOutNow();
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => {
+      clearInterval(timer);
+      evs.forEach((ev) => document.removeEventListener(ev, touch, true));
+      bar.remove();
+      document.body.style.paddingBottom = prevPad;
+    };
+  }, [currentMechanic]);
+
+  // No board access: any work order screen goes to the person's own time clock.
+  useEffect(() => {
+    if (!accessKnown || (window.__viewAs && viewAsExample)) return;
+    if (!['dashboard', 'units', 'unit', 'order', 'machines'].includes(screen) || hasBoardAccess(currentMechanic)) return;
+    setScreen(usesShiftScreen(jobTypeFor(currentMechanic)) ? 'shift' : 'timeclock');
+  }, [screen, currentMechanic, boardAccess, admins, accessKnown, canBoard]);
+
+  // Camp iPad is timesheets only: anything else (maps, work orders, safety...) bounces
+  // back to the person's own time screen.
+  useEffect(() => {
+    if (!isLowData() || !currentMechanic || window.__viewAs) return;
+    const campHome = usesShiftScreen(jobTypeFor(currentMechanic)) ? 'shift' : 'timeclock';
+    const allowed = ['login', 'shift', 'timeclock', 'myTimesheets'];
+    if (isAdmin) allowed.push('settings');
+    if (!allowed.includes(screen)) setScreen(campHome);
+  }, [screen, currentMechanic, admins]);
+
+  // A driver edited a log: the log needs approving again, and so does that person's timesheet
+  // for the same day (the two are checked against each other).
+  const flagDriverLogDayChanged = (logId) => {
+    if (isAdmin || isSafety || window.__viewAs) return;
+    const log = driverLogs.find((l) => l.id === logId);
+    if (!log || !log.start) return;
+    const date = log.start.slice(0, 10);
+    flagItemChanged('log', logId, date, 'Log edited');
+    timesheets.filter((t) => t.mechanic === log.driver && t.date === date).forEach((t) => flagItemChanged('ts', t.id, date, 'Driver log edited'));
+    productionShifts.filter((sh) => sh.employee === log.driver && sh.end && sh.start && localDateFromIso(sh.start) === date).forEach((sh) => flagItemChanged('prod', sh.id, date, 'Driver log edited'));
+  };
+
+  const persistBlocks = async (next) => {
+    setBlocks(next);
+    cacheSet('blocks', next);
+    await queueWrite('blocks', { kind: 'setWhole', value: next });
+  };
+  const persistProductionSettings = async (next) => {
+    setProductionSettings(next);
+    cacheSet('productionSettings', next);
+    await queueWrite('productionSettings', { kind: 'setWhole', value: next });
+  };
+
+  const openProductionShift = productionShifts.find((s) => s.employee === currentMechanic && !s.end);
+  const checkingShift = shiftCheck.name === currentMechanic && !shiftCheck.done;
+
+  // Machine hours start/stop come from Samsara automatically — at clock-in
+  // (start) and clock-out (stop). Only for machine types that actually have
+  // the hours fields on the shift screen. Anything the operator types
+  // themselves always wins: typing clears the "auto" flag, and an auto value
+  // is never written over a hand-entered one.
+  const usesMachineHours = (machine) => {
+    const t = machineType(machine, unitTypes);
+    return !!t && t !== 'crawler' && t !== 'grader' && t !== 'winch' && t !== 'fuel';
+  };
+  // Always-current view of the shift list for background updates that
+  // finish after the screen has moved on (a stale copy would clobber edits).
+  const productionShiftsRef = useRef([]);
+  productionShiftsRef.current = productionShifts;
+  // Asks the backend for Samsara's reading right now (so start/stop aren't
+  // up to 15 minutes behind the periodic poll). Falls back to the last
+  // saved reading if there's no signal or the backend can't be reached.
+  const fetchFreshEngineHours = async (unit, timeoutMs = 4000) => {
+    const cached = samsaraHoursFor(unit);
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      const res = await fetch(CLOUD_FUNCTION_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: APP_SECRET, mode: 'engineHoursNow' }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) return cached;
+      const data = await res.json();
+      const h = data && data.hours ? data.hours[slugForUnit(unit)] : undefined;
+      return typeof h === 'number' ? h : cached;
+    } catch (e) {
+      return cached;
+    }
+  };
+
+  // Never create a second open shift: look for one on this phone, in unsent changes, and (quickly)
+  // on the server before clocking in. Quick switches (Switch Machine / Switch Block) skip this.
+  const startingProdRef = useRef(false);
+  const findExistingOpenProduction = async (name) => {
+    const poolOf = (extra) => {
+      let pending = [];
+      try { pending = loadPendingWrites().filter((op) => op.collection === 'productionShifts' && op.kind === 'save' && op.entry).map((op) => op.entry); } catch (e) { /* ignore */ }
+      const known = new Set(productionShifts.map((x) => x.id));
+      return applyPendingWrites('productionShifts', [...productionShifts, ...pending.filter((e) => !known.has(e.id)), ...(extra || [])]).filter((x) => x && x.employee === name);
+    };
+    const hit = (list) => list.filter((x) => !x.end).sort((a, b) => new Date(b.start) - new Date(a.start))[0] || null;
+    const local = hit(poolOf());
+    if (local) return local;
+    if (navigator.onLine === false) return null;
+    try {
+      const fetched = await fetchPersonRecords('productionShiftRecords', 'employee', name, 2500);
+      if (fetched.length) setProductionShifts((prev) => { const n = mergeFetchedRecords(prev, fetched, 'productionShifts', 'end'); if (n !== prev) cacheSet('productionShifts', n); return n; });
+      return hit(applyPendingWrites('productionShifts', fetched).filter((x) => x.employee === name));
+    } catch (e) {
+      return null; // the server didn't answer in time — carry on, never block a clock-in on a weak signal
+    }
+  };
+  const startProductionShift = async (machineOverride, link) => {
+    if (link && link.groupId) return startProductionShiftInner(machineOverride, link);
+    if (startingProdRef.current) return undefined;
+    startingProdRef.current = true;
+    try {
+      const existing = await findExistingOpenProduction(currentMechanic);
+      if (existing) {
+        alert(`You're already clocked in since ${fmtDate(existing.start)} ${fmtTime(existing.start)} — nothing new was created.`);
+        return undefined;
+      }
+      return await startProductionShiftInner(machineOverride, link);
+    } finally {
+      startingProdRef.current = false;
+    }
+  };
+  const startProductionShiftInner = async (machineOverride, link) => {
+    const entry = {
+      id: uid(),
+      employee: currentMechanic,
+      employeeRole: roleFor(currentMechanic),
+      machine: machineOverride || assignedUnitFor(currentMechanic),
+      block: (link && link.block) || '',
+      start: new Date().toISOString(),
+      end: null,
+      startHours: '',
+      endHours: '',
+      spruce: '',
+      aspen: '',
+      trees: '',
+      loadCount: '',
+      topPileCount: '',
+      fuelLog: {},
+      extraTasks: [],
+      notes: '',
+      downtimeLog: [],
+    };
+    // Quick switch: this stretch belongs to the same day's timesheet as the one it follows.
+    if (link && link.groupId) { entry.groupId = link.groupId; entry.switchedFrom = link.switchedFrom || ''; if (link.switchedFromBlock) entry.switchedFromBlock = link.switchedFromBlock; }
+    // Start hours: the last saved Samsara reading goes in right away (so
+    // clocking in is never slowed down), then a fresh reading replaces it a
+    // moment later — unless the operator has already typed their own.
+    if (usesMachineHours(entry.machine)) {
+      const cachedStart = samsaraHoursFor(entry.machine);
+      if (cachedStart !== '') {
+        entry.startHours = String(cachedStart);
+        entry.startHoursAuto = true;
+      }
+    }
+    await saveOneProductionShift(entry);
+    if (usesMachineHours(entry.machine)) {
+      (async () => {
+        const fresh = await fetchFreshEngineHours(entry.machine, 25000);
+        if (fresh === '') return;
+        const live = productionShiftsRef.current.find((x) => x.id === entry.id);
+        if (!live || live.end) return;
+        const untouched = live.startHoursAuto || live.startHours === '' || live.startHours == null;
+        if (!untouched || String(live.startHours) === String(fresh)) return;
+        const patch = { startHours: String(fresh), startHoursAuto: true };
+        setProductionShifts((prev) => prev.map((x) => (x.id === entry.id ? { ...x, ...patch } : x)));
+        await queueWrite('productionShifts', { kind: 'patch', entryId: entry.id, patch });
+      })();
+    }
+    if (TRACK_ELIGIBLE_TYPES.includes(machineType(entry.machine, unitTypes))) {
+      await startMachineTrack('productionShift', entry.id, entry.machine, currentMechanic);
+    }
+  };
+
+  const patchOpenProductionShift = async (patch) => {
+    if (!openProductionShift) return;
+    await patchOneProductionShift(openProductionShift.id, patch);
+  };
+
+  // Today's stretches of one shift (machine and block switches share a groupId).
+  const dayStretches = (shift) => (!shift ? [] : [shift, ...productionShifts.filter((x) => shift.groupId && x.groupId === shift.groupId && x.id !== shift.id && x.employee === shift.employee)]);
+  const needsExtraAnswer = (shift) => dayStretches(shift).some((x) => EXTRA_ASK_TYPES.includes(machineType(x.machine, unitTypes)));
+  const dayExtraTasks = (shift) => dayStretches(shift).flatMap((x) => x.extraTasks || []);
+  const attemptProductionClockOut = async () => {
+    if (!openProductionShift) return;
+    const shiftType = machineType(openProductionShift.machine, unitTypes);
+    if (shiftType === 'grader') {
+      const worked = Math.max(0, (Date.now() - new Date(openProductionShift.start)) / 3600000 - shiftBreakHours(openProductionShift, new Date().toISOString()));
+      const bad = graderMismatch(openProductionShift.graderBlocks || [], worked);
+      if (bad) { alert(bad); return; }
+    } else if (shiftType !== 'fuel' && shiftType !== 'winch' && !openProductionShift.block) {
+      alert('Select or add a block number before clocking out.');
+      return;
+    }
+    // Clock-out is held until the production numbers are in. A typed 0 counts.
+    const blank = blankProductionFields(openProductionShift, unitTypes);
+    if (blank.length) { alert(productionNumbersMessage(blank)); return; }
+    if (!(await checkClockInMatchesLog(openProductionShift))) return;
+    setShowProductionClockOutReview(true);
+  };
+  // WT1: the clock-in has to be within 15 minutes of when the driver log shows the day starting.
+  // Blocks the clock-out and offers a one-tap fix. Clock-out time isn't compared.
+  const checkClockInMatchesLog = async (shift) => {
+    const logIso = winchLogMismatch(shift, driverLogs);
+    if (!logIso) return true;
+    const ok = window.confirm(`Your clock-in (${fmtTime(shift.start)}) doesn't match your driver log (${fmtTime(logIso)}). They have to be within ${LOG_MATCH_MINUTES} minutes of each other.\n\nPress OK to change your clock-in to ${fmtTime(logIso)}, then clock out again. Or press Cancel and fix your driver log.`);
+    if (ok) await patchOneProductionShift(shift.id, { start: logIso });
+    return false;
+  };
+
+  // Stop hours at clock-out, unless the operator typed their own. Clocking
+  // out is never held up waiting on the network (on weak signal that wait
+  // used to time out and leave the stop hours blank): the last saved Samsara
+  // reading goes in right away, and a fresh reading replaces it a moment
+  // later — retrying once if the first try fails.
+  const autoEndHoursPatch = async (shift) => {
+    if (!shift || !usesMachineHours(shift.machine)) return {};
+    const typed = shift.endHours !== '' && shift.endHours != null && !shift.endHoursAuto;
+    if (typed) return {};
+    const h = samsaraHoursFor(shift.machine);
+    return h === '' ? {} : { endHours: String(h), endHoursAuto: true };
+  };
+  const refreshEndHoursInBackground = (shiftId, machine) => {
+    if (!usesMachineHours(machine)) return;
+    const attempt = async (retriesLeft) => {
+      const live0 = productionShiftsRef.current.find((x) => x.id === shiftId);
+      if (live0 && live0.endHours !== '' && live0.endHours != null && !live0.endHoursAuto) return; // operator typed their own
+      const fresh = await fetchFreshEngineHours(machine, 25000);
+      const live = productionShiftsRef.current.find((x) => x.id === shiftId);
+      if (!live) return;
+      const untouched = live.endHoursAuto || live.endHours === '' || live.endHours == null;
+      if (!untouched) return;
+      if (fresh === '') {
+        if (retriesLeft > 0) setTimeout(() => attempt(retriesLeft - 1), 15000);
+        return;
+      }
+      if (String(live.endHours) === String(fresh)) return;
+      const patch = { endHours: String(fresh), endHoursAuto: true };
+      setProductionShifts((prev) => prev.map((x) => (x.id === shiftId ? { ...x, ...patch } : x)));
+      await queueWrite('productionShifts', { kind: 'patch', entryId: shiftId, patch });
+    };
+    attempt(2);
+  };
+
+  const confirmProductionClockOut = async (signatureDataUrl, endOverride, extraFields) => {
+    const endIso = endOverride || new Date().toISOString();
+    const signedIso = new Date().toISOString();
+    // A back-dated clock-out ("forgot to clock out yesterday") can't use
+    // today's reading — hours stay as typed in that case.
+    const hoursPatch = endOverride ? {} : await autoEndHoursPatch(openProductionShift);
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, endIso, productionShifts), signature: signatureDataUrl, signedAt: signedIso, ...hoursPatch, ...(extraFields || {}) });
+    // Earlier stretches of the same day (quick switches) get this same signature, so the whole day is signed.
+    if (openProductionShift && openProductionShift.groupId) {
+      const gid = openProductionShift.groupId;
+      const earlier = productionShifts.filter((x) => x.groupId === gid && x.id !== openProductionShift.id && x.employee === openProductionShift.employee && !x.signature);
+      for (const x of earlier) await patchOneProductionShift(x.id, { signature: signatureDataUrl, signedAt: signedIso });
+    }
+    if (!endOverride && openProductionShift) refreshEndHoursInBackground(openProductionShift.id, openProductionShift.machine);
+    if (openProductionShift && TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) {
+      await endMachineTrack('productionShift', openProductionShift.id);
+    }
+    setShowProductionClockOutReview(false);
+    setTodaysJobChoice(null);
+  };
+
+  // Switching to a unit of the same machine type (e.g. one buncher to
+  // another) just relabels the current shift — same kind of work, no
+  // reason to split the numbers. A genuinely different kind of machine
+  // finalizes the current shift (through the normal review/signature
+  // step, so nothing about that machine's numbers gets skipped) and opens
+  // a fresh one, so each machine's production stays cleanly separated
+  // instead of one shift's tallies mixing work from two different jobs.
+  // QUICK SWITCH (used by the Switch Machine button): ends this machine's stretch and starts the next
+  // one at once — no signature, no review. All of a day's stretches share a groupId so they read as one
+  // timesheet, while each keeps its own machine, block, hours, tallies and GPS track. The operator signs
+  // once at final clock-out (confirmProductionClockOut copies that signature onto every stretch).
+  const quickSwitchMachine = async (newMachine) => {
+    const cur = openProductionShift;
+    setShowSwitchMachine(false);
+    if (!cur || !newMachine || newMachine === cur.machine) return;
+    const switchIso = new Date().toISOString();
+    const groupId = cur.groupId || cur.id;
+    const hoursPatch = await autoEndHoursPatch(cur);
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso, productionShifts), groupId, switchedTo: newMachine, ...hoursPatch });
+    refreshEndHoursInBackground(cur.id, cur.machine);
+    if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
+      await endMachineTrack('productionShift', cur.id);
+    }
+    setTodaysJobChoice(newMachine);
+    // Each machine picks its own block (machines can be in completely different places), so it starts blank.
+    await startProductionShift(newMachine, { groupId, block: '', switchedFrom: cur.machine });
+  };
+  // SWITCH BLOCK: same machine, new block. Ends this block's stretch (machine hours, counts so far stay with
+  // it) and starts a new stretch on the same day's timesheet with its own hours, trees, loads and piles.
+  const quickSwitchBlock = async (newBlockRaw) => {
+    const cur = openProductionShift;
+    const newBlock = (newBlockRaw || '').trim();
+    setShowSwitchBlock(false);
+    setNewSwitchBlockText('');
+    if (!cur || !newBlock || newBlock === cur.block) return;
+    if (!cur.block) { alert('Pick this block first, then switch to the next one.'); return; }
+    const switchIso = new Date().toISOString();
+    const groupId = cur.groupId || cur.id;
+    const hoursPatch = await autoEndHoursPatch(cur);
+    await patchOneProductionShift(cur.id, { ...shiftCapPatch(cur, switchIso, productionShifts), groupId, switchedToBlock: newBlock, ...hoursPatch });
+    refreshEndHoursInBackground(cur.id, cur.machine);
+    if (TRACK_ELIGIBLE_TYPES.includes(machineType(cur.machine, unitTypes))) {
+      await endMachineTrack('productionShift', cur.id);
+    }
+    if (!(blocks || []).includes(newBlock)) { try { await addBlock(newBlock); } catch (e) { /* the block still saves on the shift */ } }
+    await startProductionShift(cur.machine, { groupId, block: newBlock, switchedFromBlock: cur.block, switchedFrom: '' });
+  };
+  const requestMachineSwitch = (newMachine) => {
+    if (!openProductionShift || !newMachine || newMachine === openProductionShift.machine) {
+      setShowSwitchMachine(false);
+      return;
+    }
+    const currentType = machineType(openProductionShift.machine, unitTypes);
+    const newType = machineType(newMachine, unitTypes);
+    setShowSwitchMachine(false);
+    if (currentType === newType) {
+      const relabel = { machine: newMachine };
+      if (openProductionShift.startHoursAuto || !openProductionShift.startHours) {
+        const h = usesMachineHours(newMachine) ? samsaraHoursFor(newMachine) : '';
+        relabel.startHours = h === '' ? '' : String(h);
+        relabel.startHoursAuto = h !== '';
+      }
+      patchOpenProductionShift(relabel);
+      return;
+    }
+    const shiftType = currentType;
+    if (shiftType !== 'fuel' && shiftType !== 'winch' && !openProductionShift.block) {
+      alert('Select or add a block number for the current machine before switching — that finalizes its numbers first.');
+      return;
+    }
+    setPendingSwitchMachine(newMachine);
+    setShowProductionClockOutReview(true);
+  };
+  const confirmMachineSwitch = async (signatureDataUrl) => {
+    const newMachine = pendingSwitchMachine;
+    const switchIso = new Date().toISOString();
+    const hoursPatch = await autoEndHoursPatch(openProductionShift);
+    await patchOpenProductionShift({ ...shiftCapPatch(openProductionShift, switchIso, productionShifts), signature: signatureDataUrl, signedAt: switchIso, ...hoursPatch });
+    if (openProductionShift) refreshEndHoursInBackground(openProductionShift.id, openProductionShift.machine);
+    if (openProductionShift && TRACK_ELIGIBLE_TYPES.includes(machineType(openProductionShift.machine, unitTypes))) {
+      await endMachineTrack('productionShift', openProductionShift.id);
+    }
+    setShowProductionClockOutReview(false);
+    setPendingSwitchMachine(null);
+    setTodaysJobChoice(newMachine);
+    await startProductionShift(newMachine);
+  };
+
+  const addExtraTask = async (desc, hours) => {
+    if (!openProductionShift || !desc.trim() || !parseFloat(hours)) return;
+    const next = [...(openProductionShift.extraTasks || []), { id: uid(), desc: desc.trim(), hours: parseFloat(hours) }];
+    await patchOpenProductionShift({ extraTasks: next });
+  };
+  const editExtraTask = async (task) => {
+    if (!openProductionShift) return;
+    await patchOpenProductionShift({ extraTasks: (openProductionShift.extraTasks || []).map((t) => (t.id === task.id ? task : t)) });
+  };
+
+  const removeExtraTask = async (taskId) => {
+    if (!openProductionShift) return;
+    await patchOpenProductionShift({ extraTasks: (openProductionShift.extraTasks || []).filter((t) => t.id !== taskId) });
+  };
+
+  const [downtimeActionPending, setDowntimeActionPending] = useState(false);
+
+  // Machine hours straight from Samsara (what the backend last polled into
+  // samsaraDiagnostics) — blank if that unit has no reading yet, so a work
+  // order never gets a made-up number.
+  const samsaraHoursFor = (unit) => {
+    const d = samsaraDiagnostics[slugForUnit(unit)];
+    const h = d && d.hours != null ? parseFloat(d.hours) : NaN;
+    return isNaN(h) ? '' : Math.round(h * 10) / 10;
+  };
+  // Everyone on the mechanic side except the person reporting.
+  const mechanicsToNotify = () => mechanics.filter((m) => m && m !== currentMechanic && jobTypeFor(m) === 'mechanic');
+  // Same note shape (and Spanish->English handling) as addNote.
+  const buildNote = async (text, type) => {
+    const note = { id: uid(), author: currentMechanic, text, ts: new Date().toISOString(), type: type || 'note' };
+    if (lang === 'es') {
+      const translated = await translateText(text);
+      if (translated) {
+        note.originalText = text;
+        note.originalLang = 'es';
+        note.text = translated;
+      }
+    }
+    return note;
+  };
+
+  const startDowntime = async (reason) => {
+    if (!openProductionShift || !reason.trim()) return;
+    setDowntimeActionPending(true);
+    try {
+      const orderId = uid();
+      const entry = { id: uid(), reason: reason.trim(), start: new Date().toISOString(), end: null, orderId };
+      await patchOpenProductionShift({ downtimeLog: [...(openProductionShift.downtimeLog || []), entry] });
+      // Also creates a real Open work order on the board, tagged to the
+      // machine, so it doesn't just sit as a log entry nobody sees.
+      if (!units.includes(openProductionShift.machine)) {
+        await persistMeta(mechanics, [...units, openProductionShift.machine]);
+      }
+      const order = {
+        id: orderId,
+        unit: openProductionShift.machine,
+        description: await buildLocalizedField('⚠ Downtime: ' + reason.trim(), lang),
+        workedOnBy: [],
+        hours: samsaraHoursFor(openProductionShift.machine),
+        dueDate: '',
+        dateCreated: localDateStr(),
+        status: 'Open',
+        notes: [],
+        createdBy: currentMechanic,
+        media: [],
+        downtime: true,
+      };
+      await saveOneOrder(order);
+      const shortReason = reason.trim().length > 120 ? reason.trim().slice(0, 117) + '…' : reason.trim();
+      notifyPeople(mechanicsToNotify(), `⚠ Machine down — ${openProductionShift.machine}`, `${currentMechanic}: ${shortReason}`);
+    } finally {
+      setDowntimeActionPending(false);
+    }
+  };
+  // Closes out whichever downtime entry is still open (no end time yet) —
+  // same "one active thing at a time" shape as startLunch/endLunch.
+  // fixInfo = { fixed: true, whatFixed, fixedBy: [names] } closes the work
+  // order that was opened when downtime was reported (status Done, who
+  // fixed it, a note saying what was fixed, and current Samsara machine
+  // hours). { fixed: false } just ends the downtime and leaves the work
+  // order open for the mechanics, with a note that the machine is running.
+  const endDowntime = async (fixInfo) => {
+    if (!openProductionShift) return;
+    const log = openProductionShift.downtimeLog || [];
+    const openIndex = log.findIndex((d) => !d.end);
+    if (openIndex === -1) return;
+    const fix = fixInfo && fixInfo.fixed ? fixInfo : { fixed: false };
+    setDowntimeActionPending(true);
+    try {
+      const endIso = new Date().toISOString();
+      const entry = log[openIndex];
+      const machine = openProductionShift.machine;
+      const nextLog = log.map((d, i) => (i === openIndex
+        ? { ...d, end: endIso, fixed: fix.fixed, ...(fix.fixed ? { whatFixed: fix.whatFixed, fixedBy: fix.fixedBy } : {}) }
+        : d));
+      await patchOpenProductionShift({ downtimeLog: nextLog });
+
+      const hrs = samsaraHoursFor(machine);
+      const existing = entry.orderId ? await getOrder(entry.orderId) : null;
+      if (fix.fixed) {
+        const noteText = `Fixed: ${fix.whatFixed} — by ${fix.fixedBy.join(', ')}. Machine back up ${fmtTime(endIso)}.`;
+        const note = await buildNote(noteText, 'fix');
+        if (existing) {
+          const crew = [...(existing.workedOnBy || [])];
+          fix.fixedBy.forEach((n) => { if (!crew.includes(n)) crew.push(n); });
+          await patchOneOrder(existing.id, {
+            status: 'Done',
+            hours: hrs !== '' ? hrs : (existing.hours || ''),
+            workedOnBy: crew,
+            notes: [...(existing.notes || []), note],
+            completedAt: endIso,
+          });
+        } else {
+          // Older downtime entries (before orders were linked) or an order
+          // that isn't loaded on this phone — record a finished work order.
+          await saveOneOrder({
+            id: uid(),
+            unit: machine,
+            description: await buildLocalizedField('⚠ Downtime: ' + (entry.reason || ''), lang),
+            workedOnBy: fix.fixedBy,
+            hours: hrs,
+            dueDate: '',
+            dateCreated: localDateStr(new Date(entry.start)),
+            status: 'Done',
+            notes: [note],
+            createdBy: currentMechanic,
+            media: [],
+            downtime: true,
+            completedAt: endIso,
+          });
+        }
+      } else if (existing) {
+        const note = await buildNote(`Machine back up ${fmtTime(endIso)} — not marked fixed, still needs a mechanic to follow up.`, 'note');
+        await patchOneOrder(existing.id, { notes: [...(existing.notes || []), note] });
+      }
+    } finally {
+      setDowntimeActionPending(false);
+    }
+  };
+
+  // Non-urgent problem an operator notices: opens an Open work order on the
+  // board and pushes a notification to the mechanics. Does NOT start a
+  // downtime clock or mark the machine down.
+  const reportDeficiency = async (text, photos) => {
+    if (!openProductionShift || !text.trim()) return;
+    const machine = openProductionShift.machine;
+    if (!units.includes(machine)) {
+      await persistMeta(mechanics, [...units, machine]);
+    }
+    const now = new Date().toISOString();
+    const order = {
+      id: uid(),
+      unit: machine,
+      description: await buildLocalizedField('🔧 Deficiency: ' + text.trim(), lang),
+      workedOnBy: [],
+      hours: samsaraHoursFor(machine),
+      dueDate: '',
+      dateCreated: localDateStr(),
+      status: 'Open',
+      notes: [],
+      createdBy: currentMechanic,
+      media: (photos || []).map((dataUrl) => ({ id: uid(), dataUrl, author: currentMechanic, ts: now })),
+      deficiency: true,
+    };
+    await saveOneOrder(order);
+    const short = text.trim().length > 120 ? text.trim().slice(0, 117) + '…' : text.trim();
+    notifyPeople(mechanicsToNotify(), `🔧 Deficiency — ${machine}`, `${currentMechanic}: ${short}`);
+  };
+
+  const addBlock = async (name) => {
+    const trimmed = name.trim();
+    if (!trimmed || blocks.includes(trimmed)) return;
+    await persistBlocks([...blocks, trimmed]);
+  };
+  RECEIPT_ADMIN = admins.includes(currentMechanic) ? { list: receipts, who: currentMechanic } : { list: [], who: '' };
+  MECHANIC_CREW = (mechanics || []).filter((m) => m && jobTypeFor(m) === 'mechanic').sort((a, b) => a.localeCompare(b));
+  const updateProductionShift = async (id, patch) => {
+    if (patch && !isAdmin && (patch.start !== undefined || patch.end !== undefined)) {
+      const prev0 = productionShifts.find((x) => x.id === id);
+      if (prev0 && shiftIsCapped(prev0.machine)) {
+        const merged = { ...prev0, ...patch };
+        const changed = String(merged.start) !== String(prev0.start) || String(merged.end) !== String(prev0.end);
+        if (changed && shiftRawHours(merged) > SHIFT_MAX_HOURS) {
+          alert(`Timesheets can't go over ${SHIFT_MAX_HOURS} hours. Check the start and end times.`);
+          return;
+        }
+      }
+    }
+    if (patch && patch.downtimeLog) {
+      const prevShift = productionShifts.find((x) => x.id === id) || {};
+      const prevLog = prevShift.downtimeLog || [];
+      const machine = prevShift.machine;
+      const who = prevShift.employee || currentMechanic;
+      const nextLog = [];
+      for (const d0 of patch.downtimeLog) {
+        let d = d0;
+        if (!d.orderId && machine) {
+          const oid = uid();
+          d = { ...d, orderId: oid };
+          const done = d.fixed === true && !!d.end;
+          const notes0 = [];
+          if (d.end) notes0.push(await buildNote(done ? `Fixed: ${d.whatFixed} — by ${(d.fixedBy || []).join(', ')}. Machine back up ${fmtTime(d.end)}.` : `Machine back up ${fmtTime(d.end)} — not marked fixed, still needs a mechanic to follow up.`, done ? 'fix' : 'note'));
+          await saveOneOrder({
+            id: oid, unit: machine,
+            description: await buildLocalizedField('⚠ Downtime: ' + d.reason, lang),
+            workedOnBy: done ? d.fixedBy : [], hours: '', dueDate: '',
+            dateCreated: localDateFromIso(prevShift.start || prevShift.end) || localDateStr(),
+            status: done ? 'Done' : 'Open', notes: notes0, createdBy: who, media: [], downtime: true,
+            ...(done ? { completedAt: d.end } : {}),
+          });
+          const shortReason = d.reason.length > 120 ? d.reason.slice(0, 117) + '…' : d.reason;
+          notifyPeople(mechanicsToNotify(), `⚠ Machine was down — ${machine}`, `${who}: ${shortReason}`);
+        } else if (d.orderId) {
+          const was = prevLog.find((x) => x.id === d.id);
+          const o = await getOrder(d.orderId);
+          const op = {};
+          if (was && was.reason !== d.reason) op.description = await buildLocalizedField('⚠ Downtime: ' + d.reason, lang);
+          if (o && d.fixed === true && d.end && o.status !== 'Done') {
+            const crew = [...(o.workedOnBy || [])];
+            (d.fixedBy || []).forEach((n) => { if (!crew.includes(n)) crew.push(n); });
+            op.status = 'Done'; op.workedOnBy = crew; op.completedAt = d.end;
+            op.notes = [...(o.notes || []), await buildNote(`Fixed: ${d.whatFixed} — by ${(d.fixedBy || []).join(', ')}. Machine back up ${fmtTime(d.end)}.`, 'fix')];
+          }
+          if (Object.keys(op).length) await patchOneOrder(d.orderId, op);
+        }
+        nextLog.push(d);
+      }
+      // A removed downtime takes its repair job with it, but only if nobody has touched that job yet.
+      for (const was of prevLog) {
+        if (was.orderId && !nextLog.some((x) => x.id === was.id)) {
+          const o = await getOrder(was.orderId, true);
+          if (o && o.status === 'Open' && !(o.notes || []).length && !(o.workedOnBy || []).length && !o.hours) await deleteOneOrder(o.id);
+        }
+      }
+      patch = { ...patch, downtimeLog: nextLog };
+    }
+    await patchOneProductionShift(id, patch);
+    setEditingShiftId(null);
+  };
+  const deleteProductionShift = async (id) => {
+    await deleteOneProductionShift(id);
+    setEditingShiftId(null);
+  };
+
+  // Someone being removed can't clock out any more, so their open shifts are closed here.
+  // Asked straight from the database: an old open shift may not be loaded on this device.
+  // Open 16 hours or less: ends now. Longer than that was forgotten: ends where it started
+  // (no hours), so nobody gets paid for days. Either way it goes to approval and can be edited.
+  const clockOutRemoved = async (name) => {
+    const db = firebase.database();
+    const now = new Date();
+    const endFor = (start) => (now - new Date(start) <= 16 * 3600 * 1000 ? now.toISOString() : start);
+    try {
+      for (const [path, field, startKey, endKey] of [
+        ['timesheetEntries', 'mechanic', 'clockIn', 'clockOut'],
+        ['productionShiftRecords', 'employee', 'start', 'end'],
+      ]) {
+        const snap = await withTimeout(db.ref(path).orderByChild(field).equalTo(name).once('value'), 15000);
+        for (const [id, rec] of Object.entries(snap.val() || {})) {
+          if (!rec[startKey] || rec[endKey] || rec.dayType) continue;
+          const end = endFor(rec[startKey]);
+          const patch = { [endKey]: end };
+          if (rec.lunchStart && !rec.lunchEnd) patch.lunchEnd = end === rec[startKey] ? rec.lunchStart : end;
+          await withTimeout(db.ref(path + '/' + id).update(patch), 15000);
+          if (path === 'productionShiftRecords') await closeOpenTrackForShift(id, end);
+        }
+      }
+    } catch (e) {
+      alert(name + " was removed, but their clock couldn't be checked. Look under Clocked In Now.");
+    }
+  };
+
+  const removeMechanic = async (name) => {
+    // Only an admin can remove another admin. Removing someone only takes them
+    // off the roster and ends their access — timesheets, production shifts,
+    // driver log books and work orders are never touched.
+    if (!isAdmin && admins.includes(name)) return;
+    const nextMechanics = mechanics.filter((m) => m !== name);
+    await persistMeta(nextMechanics, units);
+    const nextPins = { ...pins };
+    delete nextPins[name];
+    await persistPins(nextPins);
+    if (admins.includes(name)) {
+      const nextAdmins = admins.filter((a) => a !== name);
+      setAdmins(nextAdmins);
+      await saveAdmins(nextAdmins);
+    }
+    // Also clear their role/job/machine so a future same-name re-invite
+    // (a genuine possibility over the years) starts fresh rather than
+    // silently inheriting whatever access this person used to have.
+    const slug = slugForMechanic(name);
+    await firebase.database().ref('roles/' + slug).remove().catch(() => {});
+    await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
+    await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
+    setShowRemoveConfirm(null);
+    await clockOutRemoved(name);
+  };
+
+  const removeAllExceptSelf = async () => {
+    const keep = [currentMechanic];
+    await persistMeta(keep, units);
+    await persistPins({ [currentMechanic]: pins[currentMechanic] });
+    await saveAdmins(admins.filter((a) => a === currentMechanic));
+    setAdmins(admins.filter((a) => a === currentMechanic));
+    // Same cleanup as removeMechanic, for everyone being removed here too.
+    await Promise.all(
+      mechanics.filter((m) => m !== currentMechanic).map(async (m) => {
+        const slug = slugForMechanic(m);
+        await firebase.database().ref('roles/' + slug).remove().catch(() => {});
+        await firebase.database().ref('unitAssignments/' + slug).remove().catch(() => {});
+        await firebase.database().ref('boardAccess/' + slug).remove().catch(() => {});
+        await clockOutRemoved(m);
+      })
+    );
+    setShowRemoveAllConfirm(false);
+  };
+
+
+  // Saves are retried once automatically (a weak signal in the shop can make
+  // a single attempt fail), and if it still fails, the person is told
+  // directly rather than the app silently pretending it worked.
+  const persistTimesheets = async (next) => {
+    const check = await safeToOverwrite('timesheets', next);
+    if (!check.ok) {
+      alert(`Save blocked to protect existing data — this device only has ${check.nextCount} entries loaded, but the server has ${check.serverCount}. Close and fully reopen the app to sync everything, then try again.`);
+      return;
+    }
+    setTimesheets(next);
+    try {
+      await saveTimesheets(next);
+    } catch (e) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        await saveTimesheets(next);
+      } catch (e2) {
+        alert(t('saveFailedWarning'));
+      }
+    }
+  };
+
+  // Per-record equivalents — each one only ever touches its own entry's
+  // own node, so two people saving at the same moment can never collide.
+  // No safeToOverwrite guard needed here: that check existed specifically
+  // to catch a stale FULL ARRAY about to overwrite newer data written by
+  // someone else, which simply can't happen when every write is scoped to
+  // one entry's own id.
+  const saveOneTimesheetEntry = async (entry) => {
+    if (entry) flagItemChanged('ts', entry.id, entry.date, 'Changed');
+    setTimesheets((prev) => {
+      const next = prev.some((t) => t.id === entry.id) ? prev.map((t) => (t.id === entry.id ? entry : t)) : [...prev, entry];
+      cacheSet('timesheets', next);
+      return next;
+    });
+    await queueWrite('timesheets', { kind: 'save', entry });
+  };
+  const patchOneTimesheetEntry = async (entryId, patch) => {
+    { const prevE = timesheets.find((t) => t.id === entryId); if (prevE) flagItemChanged('ts', entryId, prevE.date, 'Changed'); }
+    setTimesheets((prev) => {
+      const next = prev.map((t) => (t.id === entryId ? { ...t, ...patch } : t));
+      cacheSet('timesheets', next);
+      return next;
+    });
+    await queueWrite('timesheets', { kind: 'patch', entryId, patch });
+  };
+  const deleteOneTimesheetEntry = async (entryId) => {
+    { const prevE = timesheets.find((t) => t.id === entryId); if (prevE) flagItemChanged('ts', entryId, prevE.date, 'Changed'); }
+    setTimesheets((prev) => {
+      const next = prev.filter((t) => t.id !== entryId);
+      cacheSet('timesheets', next);
+      return next;
+    });
+    await queueWrite('timesheets', { kind: 'delete', entryId });
+  };
+
+  const todayStr = () => localDateStr();
+
+  // "Clocked in now" only ever shows a time (e.g. "since 9:28 AM"), which
+  // silently assumes the shift started today. A shift that never got
+  // clocked out — a missed clock-out, an interrupted machine switch, a
+  // dropped connection — stays "open" forever, and its old start time
+  // then reads like it's from today, sometimes even later than the
+  // current time, which is exactly what "showing into the future" looks
+  // like: it's not actually in the future, it's stale by a day or more.
+  // Anything not from today gets its date spelled out and a flag, so a
+  // leftover open shift is obvious instead of mistaken for a live one.
+  const sinceLabel = (iso) => {
+    if (!iso) return '';
+    if (localDateFromIso(iso) === todayStr()) return `since ${fmtTime(iso)}`;
+    return `⚠ open since ${fmtDate(iso)} ${fmtTime(iso)} — never clocked out`;
+  };
+
+  // The "open" entry for the current mechanic today: clocked in but not yet clocked out.
+  // Find the mechanic's most recent still-open shift, regardless of what
+  // calendar date it is right now — a shift that started before midnight and
+  // gets clocked out after midnight must still be findable.
+  const openEntry = timesheets
+    .filter((t) => t.mechanic === currentMechanic && !t.clockOut)
+    .sort((a, b) => new Date(b.clockIn) - new Date(a.clockIn))[0];
+
+  // Remember that this person has a shift open, so a locked/closed phone keeps them signed in for 24 hours
+  // (instead of the usual window) and a night shift never asks for the PIN again before clock-out.
+  useEffect(() => {
+    try {
+      if (window.__viewAs || !currentMechanic) return;
+      if (openEntry || openProductionShift) localStorage.setItem('sessionOpenShift', currentMechanic);
+      else if (shiftCheck.done && localStorage.getItem('sessionOpenShift') === currentMechanic) localStorage.removeItem('sessionOpenShift');
+    } catch (e) { /* ignore */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMechanic, !!openEntry, !!openProductionShift, shiftCheck.done]);
+
+  // Phone apps (Android and iPhone): keep the app alive in the background — Android's "foreground
+  // service" (a small ongoing notification) / iPhone's background location — so unsent changes
+  // keep trying to send with the screen locked and go out as soon as signal returns. It runs while a
+  // shift is open AND while anything is still waiting to send (so a clock-out made with no signal
+  // still gets sent), and shuts itself off the moment everything has been sent. Every location
+  // update also tries to send what's waiting. Does nothing in a browser.
+  const keepAlivePending = pendingWriteCount > 0;
+  useEffect(() => {
+    const cap = window.Capacitor;
+    if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) return undefined;
+    const shiftOpen = !!(currentMechanic && (openEntry || openProductionShift));
+    if (window.__viewAs || !(shiftOpen || keepAlivePending)) return undefined;
+    let plugin = null;
+    try { plugin = cap.registerPlugin('BackgroundGeolocation'); } catch (e) { return undefined; }
+    const ka = window.__keepAlive || (window.__keepAlive = {});
+    let watcherId = null;
+    let cancelled = false;
+    const stop = () => {
+      if (watcherId) { plugin.removeWatcher({ id: watcherId }).catch(() => {}); watcherId = null; }
+      ka.running = false;
+    };
+    plugin.addWatcher(
+      {
+        backgroundTitle: 'Harder Work Orders',
+        backgroundMessage: keepAlivePending ? 'Sending your timecard…' : 'Your shift is open. Keeping it saved.',
+        requestPermissions: true,
+        stale: false,
+        distanceFilter: keepAlivePending ? 0 : 100,
+      },
+      (location, error) => {
+        if (error) { ka.error = String(error.code || error.message || 'error'); return; }
+        ka.lastWake = Date.now();
+        if (loadPendingWrites().length > 0) {
+          flushPendingWrites().then(() => setPendingWriteCount(loadPendingWrites().length)).catch(() => {});
+        }
+      }
+    ).then((id) => {
+      if (cancelled) { plugin.removeWatcher({ id }).catch(() => {}); return; }
+      watcherId = id; ka.running = true; ka.error = '';
+    }).catch((e) => { ka.running = false; ka.error = String((e && e.message) || e); });
+    // Safety valve: if something in the queue can never send, don't leave the location on forever.
+    const cap24 = (!shiftOpen && keepAlivePending) ? setTimeout(stop, 24 * 3600 * 1000) : null;
+    return () => {
+      cancelled = true;
+      if (cap24) clearTimeout(cap24);
+      stop();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMechanic, !!openEntry, !!openProductionShift, keepAlivePending]);
+
+  // Prompt to clock in once per login, only if they haven't clocked in today.
+  // It waits for the timesheets to arrive first: asking before then made it
+  // pop up for people who were already clocked in.
+  // Mechanics only — production employees already get a clear "Not clocked
+  // in" prompt right on their own Shift screen, no need to duplicate it here.
+  // Admins are skipped too — Joe opening the work order board to check on
+  // things isn't him starting a shift, so it shouldn't nag him to clock in.
+  const clockPromptDone = useRef(null);
+  useEffect(() => {
+    if (!currentMechanic) { clockPromptDone.current = null; return; }
+    if (!timesheetsReady || clockPromptDone.current === currentMechanic) return;
+    clockPromptDone.current = currentMechanic;
+    const today = todayStr();
+    const workedToday = timesheets.some((t) => t.mechanic === currentMechanic && t.clockIn && localDateFromIso(t.clockIn) === today);
+    if (!workedToday && !existingClockInFor(currentMechanic) && jobTypeFor(currentMechanic) === 'mechanic' && !isAdmin) {
+      setShowClockInPrompt(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMechanic, timesheetsReady]);
+
+  const [timeClockActionPending, setTimeClockActionPending] = useState(false);
+
+  // These buttons react to live data from Firebase, and on a weak signal
+  // there's a real window where the screen briefly reverts to the old state
+  // before the write actually lands — a repeat tap in that window can hit
+  // the wrong button entirely (e.g. lands on Clock Out instead of End
+  // Break). Locking the button the instant it's tapped closes that window.
+  // Has this person already clocked in — either an entry the app can see, or
+  // one saved on this device that hasn't reached the server yet? A device
+  // that lost its saved list (weak signal, full storage) used to forget the
+  // clock-in it had just made and offer "Clock in" again, one new entry per tap.
+  // Looks at still-open entries only, so clocking out and straight back in works.
+  // (Double taps are stopped by timeClockActionPending.)
+  const existingClockInFor = (name) => {
+    let pending = [];
+    try { pending = loadPendingWrites().filter((op) => op.collection === 'timesheets' && op.kind === 'save' && op.entry); } catch (e) {}
+    const known = new Set(timesheets.map((t) => t.id));
+    const pool = [...timesheets, ...pending.map((op) => op.entry).filter((e) => !known.has(e.id))].filter((t) => t && t.mechanic === name && t.clockIn);
+    const hit = pool
+      .filter((t) => !t.clockOut)
+      .sort((a, b) => new Date(b.clockIn) - new Date(a.clockIn))[0];
+    return hit || null;
+  };
+
+  const clockIn = async () => {
+    if (timeClockActionPending) return;
+    const already = existingClockInFor(currentMechanic);
+    if (already) {
+      alert(`You're already clocked in since ${fmtTime(already.clockIn)} — nothing new was created.`);
+      return;
+    }
+    setTimeClockActionPending(true);
+    const entry = {
+      id: uid(),
+      mechanic: currentMechanic,
+      date: todayStr(),
+      clockIn: new Date().toISOString(),
+      lunchStart: null,
+      lunchEnd: null,
+      skippedLunch: false,
+      clockOut: null,
+      jobs: [],
+    };
+    try {
+      // Quick check with the server too, in case this phone's saved copy is behind.
+      if (navigator.onLine !== false) {
+        try {
+          const fetched = await fetchPersonRecords('timesheetEntries', 'mechanic', currentMechanic, 2500);
+          const open = applyPendingWrites('timesheets', fetched).find((x) => x.mechanic === currentMechanic && !x.clockOut);
+          if (open) {
+            setTimesheets((prev) => { const n = mergeFetchedRecords(prev, fetched, 'timesheets', 'clockOut'); if (n !== prev) cacheSet('timesheets', n); return n; });
+            alert(`You're already clocked in since ${fmtDate(open.clockIn)} ${fmtTime(open.clockIn)} — nothing new was created.`);
+            return;
+          }
+        } catch (e) { /* server too slow — carry on */ }
+      }
+      await saveOneTimesheetEntry(entry);
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+
+  // Tapping Clock In with more than one unit/job in the list opens a popup; picking one
+  // sets today's job and clocks in on it. Cook/day-rate picks just switch screens (they
+  // have their own punch buttons).
+  const pickUnitToday = async (value) => {
+    setUnitPicker(false);
+    setTodaysJobChoice(value);
+    const jt = jobTypeForValue(value);
+    if (jt === 'mechanic') { setScreen('dashboard'); await clockIn(); }
+    else if (jt === 'production') { setScreen('shift'); await startProductionShift(value); }
+    else setScreen('shift');
+  };
+  const unitPickerNode = unitPicker ? (
+    <UnitPickerOverlay options={altOptionsFor(currentMechanic)} onPick={pickUnitToday} onCancel={() => setUnitPicker(false)} />
+  ) : null;
+  // Cook clock in/out: no lunch, no signature, no jobs — just punches. A
+  // cook can punch in and out several times in one day.
+  const cookClockIn = async () => {
+    if (timeClockActionPending || openEntry) return;
+    setTimeClockActionPending(true);
+    try {
+      await saveOneTimesheetEntry({
+        id: uid(),
+        mechanic: currentMechanic,
+        date: todayStr(),
+        clockIn: new Date().toISOString(),
+        lunchStart: null,
+        lunchEnd: null,
+        skippedLunch: true,
+        clockOut: null,
+        jobs: [],
+        jobType: 'cook',
+      });
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+  // Day-rate cooks: one entry per day (half / 3/4 / full) with a note.
+  const saveCookDay = async (dateStr, dayType, notes) => {
+    if (timeClockActionPending) return;
+    if (!dateStr) { setCookMsg('Pick the day first.'); return; }
+    if (dateStr > todayStr()) { setCookMsg("That day hasn't happened yet."); return; }
+    if (isDayLocked(dateStr)) { setCookMsg('That day is locked (more than 7 days ago) — ask admin to add it.'); return; }
+    setTimeClockActionPending(true);
+    try {
+      const existing = timesheets.find((t) => t.mechanic === currentMechanic && t.date === dateStr && t.dayType);
+      const fields = { date: dateStr, dayType, notes: (notes || '').trim(), clockIn: cookNoonIso(dateStr), clockOut: cookNoonIso(dateStr) };
+      if (existing) await patchOneTimesheetEntry(existing.id, fields);
+      else await saveOneTimesheetEntry({ id: uid(), mechanic: currentMechanic, lunchStart: null, lunchEnd: null, skippedLunch: true, jobs: [], jobType: 'cook', ...fields });
+      setCookMsg('Saved: ' + (COOK_DAY_TYPES.find((d) => d.key === dayType) || {}).label + ' for ' + fmtDate(dateStr));
+      setCookNotes(null);
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+  const cookClockOut = async (endIso) => {
+    if (timeClockActionPending || !openEntry) return;
+    setTimeClockActionPending(true);
+    try {
+      await patchOneTimesheetEntry(openEntry.id, { clockOut: endIso || new Date().toISOString(), skippedLunch: true });
+      setCookFixOut('');
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+
+  const startLunch = async () => {
+    if (!openEntry || timeClockActionPending) return;
+    setTimeClockActionPending(true);
+    try {
+      await patchOneTimesheetEntry(openEntry.id, { lunchStart: new Date().toISOString() });
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+
+  const endLunch = async () => {
+    if (!openEntry || timeClockActionPending) return;
+    setTimeClockActionPending(true);
+    try {
+      await patchOneTimesheetEntry(openEntry.id, { lunchEnd: new Date().toISOString() });
+    } finally {
+      setTimeClockActionPending(false);
+    }
+  };
+
+  const [pendingClockOutSkippedLunch, setPendingClockOutSkippedLunch] = useState(null);
+
+  const clockOut = async (skippedLunch, signatureDataUrl, clockOutOverride) => {
+    if (!openEntry) return;
+    await patchOneTimesheetEntry(openEntry.id, {
+      clockOut: clockOutOverride || new Date().toISOString(),
+      skippedLunch: !!skippedLunch,
+      signature: signatureDataUrl || null,
+      signedAt: signatureDataUrl ? new Date().toISOString() : null,
+    });
+    setLunchPrompt(false);
+    setPendingClockOutSkippedLunch(null);
+    setTodaysJobChoice(null);
+  };
+
+  const attemptClockOut = async () => {
+    if (!openEntry) return;
+    // Same stale-state risk seen elsewhere — if the app was just reopened
+    // and hasn't finished syncing yet, local state could still show the
+    // break as missing even though it was genuinely recorded. A fresh,
+    // direct read avoids incorrectly prompting in that case. This now
+    // reads just this one entry's own node instead of the whole
+    // collection — a smaller, faster, and more precise check than before.
+    let effectiveEntry = openEntry;
+    try {
+      const snap = await withTimeout(firebase.database().ref('timesheetEntries/' + openEntry.id).once('value'), 2500);
+      const fresh = snap.val();
+      if (fresh) effectiveEntry = fresh;
+    } catch (e) {
+      // offline or similar — fall back to local state rather than blocking clock-out entirely
+    }
+    const hasLunch = effectiveEntry.lunchStart && effectiveEntry.lunchEnd;
+    if (!hasLunch && !effectiveEntry.skippedLunch) {
+      setLunchPrompt(true);
+      return;
+    }
+    setPendingClockOutSkippedLunch(effectiveEntry.skippedLunch || false);
+  };
+
+  const addTimesheetJob = async (entryId, unit, hours, desc) => {
+    const trimmedUnit = unit.trim();
+    const parsedHours = parseFloat(hours);
+    if (!trimmedUnit || !parsedHours || parsedHours <= 0) return;
+    const entry = timesheets.find((t) => t.id === entryId);
+    const currentJobs = (entry && entry.jobs) || [];
+    await patchOneTimesheetEntry(entryId, { jobs: [...currentJobs, { id: uid(), unit: trimmedUnit, hours: parsedHours, desc: (desc || '').trim() }] });
+  };
+
+  const removeTimesheetJob = async (entryId, jobId) => {
+    const entry = timesheets.find((t) => t.id === entryId);
+    const currentJobs = (entry && entry.jobs) || [];
+    await patchOneTimesheetEntry(entryId, { jobs: currentJobs.filter((j) => j.id !== jobId) });
+  };
+
+  const updateTimesheetEntry = async (entryId, patch) => {
+    await patchOneTimesheetEntry(entryId, patch);
+  };
+
+  const deleteTimesheetEntry = async (entryId) => {
+    await deleteOneTimesheetEntry(entryId);
+  };
+
+  // Adds a whole missed day — for when clock in/out was forgotten entirely,
+  // so there's no existing entry to edit. mechanicName lets an admin add a
+  // day on behalf of anyone; a mechanic adding their own just passes their
+  // own name.
+  const addManualEntry = async (mechanicName, date, clockInLocal, clockOutLocal, lunchStartLocal, lunchEndLocal, jobs) => {
+    const entry = {
+      id: uid(),
+      mechanic: mechanicName,
+      date,
+      clockIn: clockInLocal ? new Date(clockInLocal).toISOString() : null,
+      clockOut: clockOutLocal ? new Date(clockOutLocal).toISOString() : null,
+      lunchStart: lunchStartLocal ? new Date(lunchStartLocal).toISOString() : null,
+      lunchEnd: lunchEndLocal ? new Date(lunchEndLocal).toISOString() : null,
+      skippedLunch: !lunchStartLocal && !lunchEndLocal,
+      jobs: Array.isArray(jobs) ? jobs : [],
+    };
+    await saveOneTimesheetEntry(entry);
+  };
+
+  const addManualProductionShift = async (employeeName, date, startLocal, endLocal, machine, block, numbers, downtimes, extraTasks, segments) => {
+    // Downtime told after the fact: same record + repair job as the live
+    // "Report downtime" button, just with the real start/end times.
+    const downtimeLog = [];
+    const downtimeOrders = [];
+    for (const d of downtimes || []) {
+      let endMs = new Date(d.to).getTime();
+      const startMs = new Date(d.from).getTime();
+      if (endMs <= startMs) endMs += 24 * 3600 * 1000; // ran past midnight
+      const orderId = uid();
+      const fixBits = d.fixed === true ? { fixed: true, whatFixed: d.whatFixed, fixedBy: d.fixedBy } : { fixed: false };
+      downtimeLog.push({ id: uid(), reason: d.reason, start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString(), orderId, ...fixBits });
+      downtimeOrders.push({ orderId, reason: d.reason, endIso: new Date(endMs).toISOString(), ...fixBits });
+    }
+    const shift = {
+      id: uid(),
+      employee: employeeName,
+      employeeRole: roleFor(employeeName),
+      machine,
+      block: block || null,
+      start: startLocal ? new Date(startLocal).toISOString() : null,
+      end: endLocal ? new Date(endLocal).toISOString() : null,
+      extraTasks: Array.isArray(extraTasks) ? extraTasks : [],
+      downtimeLog,
+      ...numbers,
+    };
+    // More than one block that day: the first block's stretch ends when the next begins; each later block is
+    // its own stretch (own times, tallies) on the same day's timesheet, like the Switch Block button.
+    const segs = Array.isArray(segments) ? segments.filter((x) => x && x.block && x.startIso) : [];
+    const extraShifts = [];
+    if (segs.length) {
+      shift.groupId = shift.id;
+      shift.end = segs[0].startIso;
+      shift.switchedToBlock = segs[0].block;
+      segs.forEach((sg, i) => {
+        extraShifts.push({
+          id: uid(),
+          employee: employeeName,
+          employeeRole: roleFor(employeeName),
+          machine,
+          block: sg.block,
+          start: sg.startIso,
+          end: i + 1 < segs.length ? segs[i + 1].startIso : (endLocal ? new Date(endLocal).toISOString() : null),
+          extraTasks: [],
+          downtimeLog: [],
+          groupId: shift.id,
+          switchedFrom: '',
+          switchedFromBlock: i === 0 ? block : segs[i - 1].block,
+          ...(i + 1 < segs.length ? { switchedToBlock: segs[i + 1].block } : {}),
+          ...(sg.numbers || {}),
+        });
+      });
+    }
+    await saveOneProductionShift(stripUndefined(shift));
+    for (const x of extraShifts) await saveOneProductionShift(stripUndefined(x));
+    if (downtimeOrders.length && machine) {
+      if (!units.includes(machine)) await persistMeta(mechanics, [...units, machine]);
+      for (const o of downtimeOrders) {
+        const done = o.fixed === true;
+        const note = await buildNote(done ? `Fixed: ${o.whatFixed} — by ${(o.fixedBy || []).join(', ')}. Machine back up ${fmtTime(o.endIso)}.` : `Machine back up ${fmtTime(o.endIso)} — not marked fixed, still needs a mechanic to follow up.`, done ? 'fix' : 'note');
+        await saveOneOrder({
+          id: o.orderId,
+          unit: machine,
+          description: await buildLocalizedField('⚠ Downtime: ' + o.reason, lang),
+          workedOnBy: done ? o.fixedBy : [],
+          hours: '',
+          dueDate: '',
+          dateCreated: date || localDateStr(),
+          status: done ? 'Done' : 'Open',
+          notes: [note],
+          createdBy: employeeName,
+          media: [],
+          downtime: true,
+          ...(done ? { completedAt: o.endIso } : {}),
+        });
+        const shortReason = o.reason.length > 120 ? o.reason.slice(0, 117) + '…' : o.reason;
+        notifyPeople(mechanicsToNotify(), `⚠ Machine was down — ${machine}`, `${employeeName}: ${shortReason}`);
+      }
+    }
+  };
+
+  // Locked = a worker can no longer edit that day (older than 7 days, or in an old weekly-approved week).
+  // Approving an item does not lock it.
+  const isDayLocked = (dateStr) => isDayLockedForWorker(timesheetApprovals, dateStr);
+  const writeItemApproval = (id, rec) => {
+    setItemApprovals((prev) => ({ ...prev, [id]: rec }));
+    return firebase.database().ref('itemApprovals/' + id).set(rec);
+  };
+  const approveItem = async (item) => {
+    const rec = { kind: item.kind, approvedBy: currentMechanic, approvedAt: new Date().toISOString() };
+    try { for (const id of (item.ids || [item.id])) await writeItemApproval(id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
+  };
+  const unapproveItem = async (item) => {
+    const rec = { kind: item.kind, needsReapproval: true, changedBy: currentMechanic, changedAt: new Date().toISOString(), reason: 'Un-approved' };
+    try { for (const id of (item.ids || [item.id])) await writeItemApproval(id, rec); } catch (e) { alert("Couldn't save — check your signal and try again."); }
+  };
+  // A worker (not admin / safety coordinator) changed something that was already approved: it goes back to
+  // needing approval and shows a "changed" flag. Brand new items simply start out as needing approval.
+  const flagItemChanged = (kind, id, dateStr, reason) => {
+    if (!id || isAdmin || isSafety || window.__viewAs) return;
+    const st = itemApprovalState({ id, kind, date: dateStr }, itemApprovals, timesheetApprovals, driverLogApprovals);
+    if (st.status !== 'approved') return;
+    const rec = { kind, needsReapproval: true, previouslyApprovedBy: st.by || '', changedBy: currentMechanic, changedAt: new Date().toISOString(), reason: reason || 'Changed' };
+    writeItemApproval(id, rec).catch((e) => console.error('flag changed item failed', e));
+  };
+  const approvalItems = (isAdmin || isSafety)
+    ? buildApprovalItems(timesheets, productionShifts, driverLogs, itemApprovals, timesheetApprovals, driverLogApprovals, unitTypes, isSafety)
+    : [];
+  const approvalPendingCount = approvalItems.filter((it) => it.state.status !== 'approved').length;
+  const approvalChangedCount = approvalItems.filter((it) => it.state.status === 'changed').length;
+  const approvalStateById = {};
+  approvalItems.forEach((it) => { approvalStateById[it.id] = it.state; });
+  const openApprovalsPage = (fromScreen) => { setApprovalsFrom(fromScreen || 'team'); setApprovalSelectedId(null); setScreen('approvals'); };
+
+  // Always shows 2 decimals, even for whole numbers (9 -> "9.00") — unlike
+  // fmtHoursDecimal, which strips trailing zeros for the app's own
+  // on-screen displays. The bookkeeper's format keeps them, so this export
+  // needs its own formatter to match exactly.
+  const fmtHoursFixed2 = (h) => (h || 0).toFixed(2);
+  const roundToHalf = (n) => Math.round(n * 2) / 2;
+  // Seconds-precision time, for this export only — the shared fmtTime used
+  // for on-screen display deliberately omits seconds since that's just
+  // clutter there, but the bookkeeper's payroll record format includes it.
+  const fmtTimeWithSeconds = (iso) => (iso ? new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true, timeZone: APP_TZ }) : '');
+
+  // Export & Share always covers whole calendar month(s): the month of the
+  // From date through the month of the To date (or just the month of
+  // whichever is filled in, or the current month if neither is), so the file
+  // always has every day for everyone and pastes straight into Excel.
+  const exportTimesheetsFullMonth = (includeProduction) => {
+    const today = todayStr();
+    const a = tsFilterStart || tsFilterEnd || today;
+    const b = tsFilterEnd || tsFilterStart || today;
+    const [lo, hi] = a <= b ? [a, b] : [b, a];
+    const rangeStart = lo.slice(0, 7) + '-01';
+    const [hy, hm] = hi.split('-').map(Number);
+    const rangeEnd = hi.slice(0, 7) + '-' + String(new Date(Date.UTC(hy, hm, 0)).getUTCDate()).padStart(2, '0');
+    const entries = timesheets.filter((t) => (!tsFilterMechanic || t.mechanic === tsFilterMechanic) && t.date >= rangeStart && t.date <= rangeEnd);
+    const prod = includeProduction
+      ? productionShifts.filter((s) => {
+          const d = localDateFromIso(s.start || s.end);
+          return (!tsFilterMechanic || s.employee === tsFilterMechanic) && d >= rangeStart && d <= rangeEnd;
+        })
+      : [];
+    return exportTimesheets(entries, prod, undefined, rangeStart, rangeEnd, { includeProduction, name: tsFilterMechanic || '', totalLabel: 'Month total:' });
+  };
+  // Export & Share: asks the backend for the SAME Excel file the automatic monthly
+  // email sends (one tab per person, hours rounded to the nearest 0.5, every day
+  // listed), for this date range, then hands it to the phone's share sheet.
+  // Needs a connection — the file is built on the server so every export matches.
+  const exportTimesheets = async (entries, productionEntries, filenamePrefix, rangeStart, rangeEnd, opts) => {
+    opts = opts || {};
+    if (!rangeStart || !rangeEnd) { alert('Pick a date range first.'); return; }
+    try {
+      const res = await fetch(CLOUD_FUNCTION_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: APP_SECRET,
+          mode: 'exportTimesheets',
+          startStr: rangeStart,
+          endStr: rangeEnd,
+          includeMechanics: true,
+          includeProduction: opts.includeProduction !== false,
+          name: opts.name || '',
+          totalLabel: opts.totalLabel || 'Week total:',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.base64) throw new Error(json.error || ('HTTP ' + res.status));
+      const bin = atob(json.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const filename = `${filenamePrefix ? filenamePrefix + '-' : ''}${json.filename}`;
+      const file = new File([bytes], filename, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: 'Timesheets export',
+            text: timesheetSettings.email ? `Timesheets for ${timesheetSettings.email}` : 'Timesheets export',
+          });
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return; // cancelled the share sheet — don't also download
+        }
+      }
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      alert("Couldn't make the export — it needs a connection (" + (e.message || 'try again') + ").");
+    }
+  };
+  // Old single-sheet CSV builder — no longer used by the Export buttons (kept
+  // only so nothing else that might reference it breaks).
+  const exportTimesheetsCsvLegacy = async (entries, productionEntries, filenamePrefix, rangeStart, rangeEnd) => {
+    const rows = [];
+
+    if (entries.length > 0) {
+      const sorted = [...entries].sort((a, b) => (a.mechanic || '').localeCompare(b.mechanic || '') || (a.date || '').localeCompare(b.date || ''));
+      const byMechanic = {};
+      sorted.forEach((e) => {
+        const name = e.mechanic || 'Unknown';
+        if (!byMechanic[name]) byMechanic[name] = [];
+        byMechanic[name].push(e);
+      });
+
+      const mechanicNames = Object.keys(byMechanic).sort();
+      mechanicNames.forEach((name, mechanicIndex) => {
+        if (mechanicIndex > 0) { rows.push([]); rows.push([]); }
+        rows.push(['Mechanic', 'Date', 'Clock In', 'Clock Out', 'Break Start', 'Break End', 'Worked Through Break', 'Paid Hours', 'Jobs']);
+
+        const entriesByDate = {};
+        byMechanic[name].forEach((e) => {
+          if (!entriesByDate[e.date]) entriesByDate[e.date] = [];
+          entriesByDate[e.date].push(e);
+        });
+        // A day with more than one clock-in/out (e.g. left and came back
+        // later) sorts oldest-first so the pairs read in the order they
+        // actually happened, not whatever order they were saved in.
+        Object.values(entriesByDate).forEach((list) => list.sort((a, b) => new Date(a.clockIn || 0) - new Date(b.clockIn || 0)));
+
+        // Only fill in every day when an explicit range was actually
+        // requested (the weekly export, or Export & Share with From/To
+        // both set) — an open-ended "all time" export has no natural
+        // range to fill in against, so it stays as just the days with
+        // real entries, same as before.
+        const dates = (rangeStart && rangeEnd)
+          ? (() => {
+              const list = [];
+              let d = new Date(rangeStart + 'T00:00:00');
+              const end = new Date(rangeEnd + 'T00:00:00');
+              while (d <= end) {
+                list.push(d.toISOString().slice(0, 10));
+                d.setDate(d.getDate() + 1);
+              }
+              return list;
+            })()
+          : Object.keys(entriesByDate).sort();
+
+        let regularTotal = 0;
+        let overtimeTotal = 0;
+        let cookDayTotal = 0;
+        dates.forEach((dateStr) => {
+          const dayEntries = entriesByDate[dateStr];
+          if (!dayEntries || dayEntries.length === 0) {
+            rows.push([name, dateStr, '', '', '', '', '', '', '']);
+            return;
+          }
+          // Combined total for the day across every clock-in/out pair —
+          // this is what the 10-hour overtime threshold applies to, not
+          // any single pair on its own, so someone who left and came
+          // back later the same day is measured against their whole day.
+          const hours = dayEntries.reduce((sum, e) => sum + entryHours(e), 0);
+          // Overtime is anything worked beyond 10 hours in that one day —
+          // the only rule used here, confirmed directly against real
+          // payroll totals rather than assumed.
+          const dailyOvertime = Math.max(0, hours - 10);
+          const dailyRegular = hours - dailyOvertime;
+          regularTotal += dailyRegular;
+          overtimeTotal += dailyOvertime;
+          const jobsStr = dayEntries.flatMap((e) => cookDayInfo(e) ? [cookDayInfo(e).label + (e.notes ? ': ' + e.notes : '')] : (e.jobs || []).map((j) => `${j.unit}: ${j.hours}h${j.desc ? ' - ' + j.desc : ''}`)).join(' | ');
+          cookDayTotal += dayEntries.reduce((sum, e) => sum + cookDaysOf(e), 0);
+          const workedThroughBreak = dayEntries.some((e) => e.skippedLunch) ? 'Yes' : 'No';
+          rows.push([
+            name,
+            dateStr,
+            dayEntries.map((e) => fmtTimeWithSeconds(e.clockIn)).join(' / '),
+            dayEntries.map((e) => fmtTimeWithSeconds(e.clockOut)).join(' / '),
+            dayEntries.map((e) => fmtTimeWithSeconds(e.lunchStart)).filter(Boolean).join(' / '),
+            dayEntries.map((e) => fmtTimeWithSeconds(e.lunchEnd)).filter(Boolean).join(' / '),
+            workedThroughBreak,
+            fmtHoursFixed2(hours),
+            jobsStr,
+          ]);
+        });
+        rows.push(['', '', '', '', '', '', 'Regular Hours (nearest 0.5):', fmtHoursFixed2(roundToHalf(regularTotal)), '']);
+        rows.push(['', '', '', '', '', '', 'Overtime Hours (nearest 0.5):', fmtHoursFixed2(roundToHalf(overtimeTotal)), '']);
+        rows.push(['', '', '', '', '', '', 'Total Hours (nearest 0.5):', fmtHoursFixed2(roundToHalf(regularTotal + overtimeTotal)), '']);
+        if (cookDayTotal > 0) rows.push(['', '', '', '', '', '', 'Cook days (day rate):', String(cookDayTotal), '']);
+      });
+    }
+
+    if (productionEntries && productionEntries.length > 0) {
+      if (entries.length > 0) { rows.push([]); rows.push([]); }
+      rows.push(['═══ PRODUCTION ═══']);
+      rows.push(['Employee', 'Date', 'Machine', 'Block', 'Start', 'End', 'Paid Hours', 'Extra Hours (billing only)', 'Production', 'Downtime Reports', 'Downtime Duration', 'Downtime Detail']);
+      const sortedProd = [...productionEntries].sort((a, b) => (a.employee || '').localeCompare(b.employee || '') || (a.end || '').localeCompare(b.end || ''));
+      // With an explicit range, every production employee gets every day in
+      // it (blank rows for days not worked), same as the regular section and
+      // the emailed monthly report. Insert an empty placeholder shift for
+      // each missing day so it flows through the same row builder below.
+      let prodList = sortedProd;
+      if (rangeStart && rangeEnd) {
+        const days = [];
+        const dEnd = new Date(rangeEnd + 'T00:00:00Z');
+        for (let d = new Date(rangeStart + 'T00:00:00Z'); d <= dEnd; d.setUTCDate(d.getUTCDate() + 1)) days.push(d.toISOString().slice(0, 10));
+        const byEmp = {};
+        sortedProd.forEach((s) => { (byEmp[s.employee] = byEmp[s.employee] || []).push(s); });
+        prodList = [];
+        Object.keys(byEmp).sort((a, b) => (a || '').localeCompare(b || '')).forEach((emp) => {
+          const byDay = {};
+          byEmp[emp].forEach((s) => { const k = localDateFromIso(s.start || s.end); (byDay[k] = byDay[k] || []).push(s); });
+          days.forEach((day) => {
+            if (byDay[day]) byDay[day].sort((a, b) => (a.start || '').localeCompare(b.start || '')).forEach((s) => prodList.push(s));
+            else prodList.push({ employee: emp, _blankDay: day });
+          });
+        });
+      }
+      let lastEmployee = null;
+      // Running totals for the employee being listed — written as a Total row under their last day.
+      let tot = null;
+      const flushTotal = () => {
+        if (!tot) return;
+        const prodParts = [];
+        if (tot.types.has('buncher')) prodParts.push(`${tot.trees} trees`);
+        if (tot.types.has('skidder') || tot.types.has('processor')) { prodParts.push(`${tot.spruce} spruce`); prodParts.push(`${tot.aspen} aspen`); }
+        if (tot.types.has('loader')) { prodParts.push(`${tot.loadCount} loads`); prodParts.push(`${tot.topPileCount} top piles`); }
+        rows.push([`${tot.employee} TOTAL`, '', '', '', '', '', fmtHoursDecimal(tot.hours), tot.extra > 0 ? fmtHoursDecimal(tot.extra) : '', prodParts.join(', '), tot.downCount || '', tot.downHours > 0 ? fmtHoursDecimal(tot.downHours) : '', '']);
+        tot = null;
+      };
+      prodList.forEach((s) => {
+        if (s.employee !== lastEmployee) {
+          flushTotal();
+          if (lastEmployee !== null) rows.push([]);
+          rows.push([`── ${s.employee} ──`]);
+          tot = { employee: s.employee, hours: 0, extra: 0, trees: 0, spruce: 0, aspen: 0, loadCount: 0, topPileCount: 0, downCount: 0, downHours: 0, types: new Set() };
+        }
+        lastEmployee = s.employee;
+        if (s._blankDay) { rows.push([s.employee, s._blankDay, '', '', '', '', '', '', '', '', '', '']); return; }
+        // Shift hours round to the nearest half hour (same as mechanic entries); extra tasks and downtime below stay as entered.
+        const hours = s.start && s.end ? Math.round(shiftRawHours(s) * 2) / 2 + shiftBankedInHours(s) : 0;
+        const extraHours = (s.extraTasks || []).reduce((sum, t) => sum + (parseFloat(t.hours) || 0), 0);
+        const downtimeLog = s.downtimeLog || [];
+        const downtimeHours = downtimeLog.reduce((sum, d) => sum + (d.start && d.end ? (new Date(d.end) - new Date(d.start)) / 1000 / 60 / 60 : 0), 0);
+        const downtimeDetail = downtimeLog
+          .map((d) => `${fmtTime(d.start || d.time)} to ${d.end ? fmtTime(d.end) : 'ongoing'}: ${d.reason || d.note || ''}`)
+          .join(' | ');
+        const mType = machineType(s.machine, unitTypes);
+        if (tot) {
+          tot.hours += hours; tot.extra += extraHours; tot.downCount += downtimeLog.length; tot.downHours += downtimeHours;
+          tot.trees += Number(s.trees) || 0; tot.spruce += Number(s.spruce) || 0; tot.aspen += Number(s.aspen) || 0;
+          tot.loadCount += Number(s.loadCount) || 0; tot.topPileCount += Number(s.topPileCount) || 0;
+          if (mType) tot.types.add(mType);
+        }
+        // A day with no counts shows 0, not blank.
+        const prodText = mType === 'buncher' ? `${s.trees || 0} trees`
+          : (mType === 'skidder' || mType === 'processor') ? `${s.spruce || 0} spruce, ${s.aspen || 0} aspen`
+          : mType === 'loader' ? `${s.loadCount || 0} loads, ${s.topPileCount || 0} top piles`
+          : (productionSummary(s, unitTypes) === '—' ? '' : productionSummary(s, unitTypes));
+        rows.push([
+          s.employee,
+          localDateFromIso(s.start || s.end),
+          s.machine,
+          s.block || '',
+          fmtTime(s.start),
+          fmtTime(s.end),
+          fmtHoursDecimal(hours),
+          extraHours > 0 ? fmtHoursDecimal(extraHours) : '',
+          prodText,
+          downtimeLog.length || '',
+          downtimeHours > 0 ? fmtHoursDecimal(downtimeHours) : '',
+          downtimeDetail,
+        ]);
+      });
+      flushTotal();
+    }
+
+    // The leading \uFEFF (byte-order mark) tells Excel the file is UTF-8, so
+    // characters like — and ═ don't turn into "â€”" garbage.
+    const csv = '\uFEFF' + rows.map((r) => r.map((cell) => `"${String(cell || '').replace(/"/g, '""')}"`).join(',')).join('\n');
+    const filename = `${filenamePrefix || 'timesheets'}-${todayStr()}.csv`;
+    const file = new File([csv], filename, { type: 'text/csv;charset=utf-8' });
+
+    if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: 'Timesheets export',
+          text: timesheetSettings.email ? `Timesheets for ${timesheetSettings.email}` : 'Timesheets export',
+        });
+        return;
+      } catch (e) {
+        // user cancelled the share sheet — fall through to download
+      }
+    }
+    // Fallback: plain download if sharing isn't available on this device
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const addUnit = async (type) => {
+    const name = newUnitName.trim();
+    if (!name || units.includes(name)) return;
+    await persistMeta(mechanics, [...units, name]);
+    if (type) await firebase.database().ref('unitTypes/' + slugForUnit(name)).set(type).catch(() => alert("Couldn't save the type tag — check your signal and try again."));
+    const plate = unitNeedsPlate(type) ? newUnitPlate.trim().toUpperCase() : '';
+    if (plate) await saveUnitPlate(name, plate).catch(() => alert("Added the unit, but couldn't save its licence plate — set it again from the unit's card."));
+    setNewUnitName('');
+    setNewUnitPlate('');
+    setShowAddUnit(false);
+  };
+  const setUnitType = async (name, type) => {
+    if (type) {
+      await firebase.database().ref('unitTypes/' + slugForUnit(name)).set(type).catch(() => alert("Couldn't save — check your signal and try again."));
+    } else {
+      await firebase.database().ref('unitTypes/' + slugForUnit(name)).remove().catch(() => alert("Couldn't save — check your signal and try again."));
+    }
+  };
+  const renameUnit = async (oldName, newName) => {
+    const trimmed = newName.trim();
+    if (!trimmed || trimmed === oldName) return;
+    if (units.includes(trimmed)) {
+      alert('A unit with that number already exists.');
+      return;
+    }
+    await persistMeta(mechanics, units.map((u) => (u === oldName ? trimmed : u)));
+    // Read the current type straight from Firebase rather than trusting
+    // local state, which could be a moment stale right at rename time —
+    // and fall back to a case-insensitive search in case the old unit's
+    // exact-case slug doesn't match what's actually stored (this is
+    // exactly what silently lost the type tag before: slugForUnit is
+    // case-sensitive, so "Hb1" and "HB1" are different keys).
+    let oldType = null;
+    try {
+      const snap = await firebase.database().ref('unitTypes').once('value');
+      const allTypes = snap.val() || {};
+      const exactSlug = slugForUnit(oldName);
+      oldType = allTypes[exactSlug] || null;
+      if (!oldType) {
+        const matchKey = Object.keys(allTypes).find((k) => k.toLowerCase() === exactSlug.toLowerCase());
+        if (matchKey) oldType = allTypes[matchKey];
+      }
+    } catch (e) {
+      oldType = unitTypes[slugForUnit(oldName)]; // fall back to local state if Firebase read itself fails
+    }
+    if (oldType) {
+      await firebase.database().ref('unitTypes/' + slugForUnit(trimmed)).set(oldType).catch(() => alert("Renamed the unit, but couldn't carry over its type tag — set it again from the dropdown."));
+      await firebase.database().ref('unitTypes/' + slugForUnit(oldName)).remove().catch(() => {});
+    }
+    // The licence plate belongs to the unit, so it follows the rename too.
+    const oldPlate = (unitPlates || {})[slugForUnit(oldName)];
+    if (oldPlate) {
+      await saveUnitPlate(trimmed, oldPlate).catch(() => alert("Renamed the unit, but couldn't carry over its licence plate — set it again from the unit's card."));
+      await saveUnitPlate(oldName, null).catch(() => {});
+    }
+    // Anyone currently assigned to this unit should follow the rename,
+    // rather than being silently left pointing at a unit number that no
+    // longer exists.
+    const reassignments = {};
+    Object.entries(unitAssignments).forEach(([slug, unit]) => {
+      if (unit === oldName) reassignments[slug] = trimmed;
+    });
+    if (Object.keys(reassignments).length > 0) {
+      await firebase.database().ref('unitAssignments').update(reassignments).catch(() => alert("Renamed the unit, but couldn't update everyone's assignment — check their assignment manually."));
+    }
+  };
+
+  const createOrder = async (data, scanPhotoDataUrl) => {
+    const unitName = (data.unit || activeUnit || '').trim();
+    if (!unitName) return;
+    if (!units.includes(unitName)) {
+      await persistMeta(mechanics, [...units, unitName]);
+    }
+    const descriptionField = await buildLocalizedField(data.description, lang);
+    const order = {
+      id: uid(),
+      unit: unitName,
+      description: descriptionField,
+      workedOnBy: [currentMechanic],
+      hours: data.hours !== '' && data.hours != null ? data.hours : samsaraHoursFor(unitName),
+      dueDate: data.dueDate,
+      dateCreated: localDateStr(),
+      status: 'Open',
+      notes: [],
+      createdBy: currentMechanic,
+      onBoard: true, // new orders show up right away; older/queued ones need to be pulled out deliberately
+      media: scanPhotoDataUrl ? [{ id: uid(), dataUrl: scanPhotoDataUrl, author: currentMechanic, ts: new Date().toISOString() }] : [],
+    };
+    await saveOneOrder(order);
+    setShowAddOrder(false);
+    setScanReviewData(null);
+  };
+
+  // Auto-creates a work order the moment a unit crosses the oil-change
+  // interval, using whatever hours Samsara most recently reported and
+  // that unit's baseline from oilChangeBaselines. A unit is skipped
+  // entirely (never flagged) until it has BOTH a real Samsara hours
+  // reading and a baseline set — no baseline means "never configured",
+  // not "overdue by everything". Runs on every admin/foreman's phone
+  // whenever the diagnostics data changes, guarded by an "already has an
+  // open one" check so it doesn't double up — same tradeoff as the
+  // other auto-created-orders logic elsewhere in this app: a same-instant
+  // race across two admins' phones could in theory create two, but
+  // that's rare and easy to spot/delete, versus needing a server-side
+  // scheduler for this one thing.
+  useEffect(() => {
+    if ((!isAdmin && !isForeman) || !ordersLive) return;
+    units.forEach((unit) => {
+      const slug = slugForUnit(unit);
+      const diag = samsaraDiagnostics[slug];
+      const baseline = oilChangeBaselines[slug];
+      if (!diag || diag.hours == null || baseline == null) return;
+      if (!isOilChangeDue(diag.hours, baseline, productionSettings.oilChangeIntervalHours)) return;
+      const alreadyOpen = orders.some((o) => o.unit === unit && o.oilChangeDue && o.status !== 'Done');
+      if (alreadyOpen) return;
+      // One order per unit per oil-change cycle: fixed id (so two phones writing at once overwrite
+      // the same record instead of making two) plus an in-flight guard for this phone.
+      const autoId = `oil-due-${slug}-${Math.round(baseline)}`;
+      if (orders.some((o) => o.id === autoId)) return;
+      if (oilAutoInFlight.current[autoId]) return;
+      oilAutoInFlight.current[autoId] = true;
+      (async () => {
+        const hoursSince = Math.round(diag.hours - baseline);
+        const descriptionField = await buildLocalizedField(
+          `Oil change due — ${hoursSince} hours since last change (auto-generated from Samsara).`,
+          lang
+        );
+        const order = {
+          id: autoId,
+          unit,
+          description: descriptionField,
+          workedOnBy: [],
+          hours: diag.hours,
+          dueDate: '',
+          dateCreated: localDateStr(),
+          status: 'Open',
+          notes: [],
+          createdBy: 'Samsara auto-alert',
+          onBoard: true,
+          media: [],
+          oilChangeDue: true,
+          autoGenerated: true,
+        };
+        if (await finishedOrderExists(autoId)) return;
+        await saveOneOrder(order);
+      })();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [samsaraDiagnostics, oilChangeBaselines, units.join(','), productionSettings.oilChangeIntervalHours]);
+
+  // Same idea for genset / light tower units on the time-based reminder: once the number of days
+  // is up, create the one oil change work order for this cycle (fixed id built from the last-change
+  // date, so two phones writing at once overwrite each other instead of making two).
+  useEffect(() => {
+    if ((!isAdmin && !isForeman) || !ordersLive) return;
+    units.forEach((unit) => {
+      const timed = timedOilInfo(unit);
+      if (!timed || !timed.overdue) return;
+      if (orders.some((o) => o.unit === unit && o.oilChangeDue && o.status !== 'Done')) return;
+      const autoId = `oil-due-${timed.slug}-${timed.date}`;
+      if (orders.some((o) => o.id === autoId)) return;
+      if (oilAutoInFlight.current[autoId]) return;
+      oilAutoInFlight.current[autoId] = true;
+      (async () => {
+        if (await finishedOrderExists(autoId)) return;
+        const descriptionField = await buildLocalizedField(
+          `Oil change due — ${timed.daysSince} days since last change (time-based reminder, ${timed.days} days).`,
+          lang
+        );
+        await saveOneOrder({
+          id: autoId,
+          unit,
+          description: descriptionField,
+          workedOnBy: [],
+          hours: '',
+          dueDate: '',
+          dateCreated: localDateStr(),
+          status: 'Open',
+          notes: [],
+          createdBy: 'Oil reminder',
+          onBoard: true,
+          media: [],
+          oilChangeDue: true,
+          autoGenerated: true,
+        });
+      })();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oilReminders, oilChangeDates, samsaraDiagnostics, unitTypes, units.join(','), orders.length, ordersLive]);
+
+  // Tidies up duplicate auto-generated oil change orders from before the one-per-cycle fix:
+  // keeps the oldest open one per unit and removes the untouched extras.
+  useEffect(() => {
+    if (!isAdmin || !isOnline) return;
+    const byUnit = {};
+    orders.filter((o) => o.oilChangeDue && o.autoGenerated && o.status !== 'Done').forEach((o) => { (byUnit[o.unit] = byUnit[o.unit] || []).push(o); });
+    Object.values(byUnit).forEach((list) => {
+      if (list.length < 2) return;
+      list.sort((a, b) => String(a.dateCreated || '').localeCompare(String(b.dateCreated || '')) || String(a.id).localeCompare(String(b.id)));
+      list.slice(1).forEach((o) => {
+        const untouched = (!o.notes || o.notes.length === 0) && (!o.media || o.media.length === 0) && (!o.workedOnBy || o.workedOnBy.length === 0) && o.status === 'Open';
+        if (untouched) deleteOneOrder(o.id);
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, isOnline, orders]);
+
+  // Mechanic-initiated oil change work order (Oil Changes screen) — same shape
+  // as the auto-generated one, so closing it records the new baseline the
+  // same way (see updateOrder). Refuses to double up if one is already open.
+  const createOilChangeOrder = async (unit, currentHours, baselineHours) => {
+    if (orders.some((o) => o.unit === unit && o.oilChangeDue && o.status !== 'Done')) {
+      alert(`There's already an open oil change work order for ${unit}.`);
+      return;
+    }
+    const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE_INTERVAL_HOURS;
+    const hasBoth = currentHours != null && baselineHours != null;
+    const text = hasBoth
+      ? `Oil change — ${Math.round(currentHours - baselineHours)} hours since last change, ${Math.max(0, Math.round(interval - (currentHours - baselineHours)))} hrs left (requested by ${currentMechanic}).`
+      : `Oil change requested by ${currentMechanic}.`;
+    const descriptionField = await buildLocalizedField(text, lang);
+    await saveOneOrder({
+      id: uid(),
+      unit,
+      description: descriptionField,
+      workedOnBy: [],
+      hours: currentHours != null ? currentHours : '',
+      dueDate: '',
+      dateCreated: localDateStr(),
+      status: 'Open',
+      notes: [],
+      createdBy: currentMechanic,
+      onBoard: true,
+      media: [],
+      oilChangeDue: true,
+    });
+    alert(`Oil change work order created for ${unit} — it's on the board.`);
+  };
+
+  // Older orders saved before this feature existed have no onBoard field at
+  // all — treated as already on the board so nothing already-visible
+  // suddenly vanishes the moment this ships.
+  const isOnBoard = (order) => order.onBoard !== false;
+
+  const pullOntoBoard = async (orderId) => {
+    await updateOrder(orderId, { onBoard: true });
+  };
+
+  const pullOffBoard = async (orderId) => {
+    await updateOrder(orderId, { onBoard: false });
+  };
+
+  // Sends a photo of a receipt/invoice to the backend, which asks Claude to
+  // read it, then opens the normal new-work-order form pre-filled with
+  // whatever it found — nothing is ever saved without the person reviewing
+  // and confirming it first.
+  // "Scan a receipt": the photo of the receipt/invoice IS the work order. It is
+  // saved straight away as a new work order with the photo attached — no form to
+  // fill in. If the receipt can be read, its vendor/amount/date become the
+  // description and a unit it mentions is used; otherwise (or with no signal)
+  // the work order is still created with the photo alone. Everything can be
+  // edited afterwards from the board.
+  const RECEIPT_UNIT_NAME = 'Receipts / Invoices';
+  const handleScanReceipt = async (file) => {
+    setScanningReceipt(true);
+    try {
+      const compressed = await compressImage(file);
+      let ex = {};
+      try {
+        const res = await fetch(CLOUD_FUNCTION_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: APP_SECRET, mode: 'scanReceipt', image: compressed.split(',')[1], mediaType: 'image/jpeg' }),
+        });
+        if (res.ok) ex = (await res.json()).extracted || {};
+      } catch (e) { /* can't read it right now — the photo alone still becomes the work order */ }
+      const descParts = [];
+      if (ex.vendor) descParts.push(`Vendor: ${ex.vendor}`);
+      if (ex.amount) descParts.push(`Amount: ${ex.amount}`);
+      if (ex.date) descParts.push(`Date on receipt: ${ex.date}`);
+      if (ex.description) descParts.push(ex.description);
+      const description = descParts.length ? `Receipt/invoice — ${descParts.join(' · ')}` : `Receipt/invoice photo (scanned by ${currentMechanic})`;
+      const unit = (ex.unit && units.includes(ex.unit)) ? ex.unit : (activeUnit && units.includes(activeUnit) ? activeUnit : RECEIPT_UNIT_NAME);
+      await createOrder({ unit, description, hours: '', dueDate: '' }, compressed);
+      alert(`Work order created from the receipt${unit === RECEIPT_UNIT_NAME ? ` under "${RECEIPT_UNIT_NAME}" — open it on the board to move it to a unit` : ` for ${unit}`}.`);
+    } catch (e) {
+      alert("Couldn't save that photo — try again.");
+    } finally {
+      setScanningReceipt(false);
+    }
+  };
+
+  // Instead of pre-assigning who's "supposed" to work on something,
+  // whoever actually opens and edits an order (including just checking
+  // off a checklist item) gets automatically credited on it — every
+  // checklist-related function already funnels through here, so this one
+  // spot covers all of them.
+  const withWorkedOnBy = (order) => {
+    const existing = order.workedOnBy || [];
+    if (existing.includes(currentMechanic)) return existing;
+    return [...existing, currentMechanic];
+  };
+
+  const updateOrder = async (id, patch) => {
+    const order = orders.find((o) => o.id === id);
+    if (!order) return;
+    await patchOneOrder(id, { ...patch, workedOnBy: withWorkedOnBy(order) });
+    // Closing out an oil-change work order resets that unit's baseline to
+    // whatever hours Samsara last reported, so the next one isn't due
+    // again immediately. Only fires on the Open->Done transition, and
+    // only if there's an actual hours reading to reset to.
+    if (patch.status === 'Done' && order.status !== 'Done' && order.oilChangeDue) {
+      const slug = slugForUnit(order.unit);
+      const currentHours = samsaraDiagnostics[slug] && samsaraDiagnostics[slug].hours;
+      if (currentHours != null && !isNaN(parseFloat(currentHours))) {
+        await setOilChangeBaseline(order.unit, currentHours);
+      } else if (TIMED_OIL_TYPES.includes(unitTypes[slug])) {
+        // No Samsara hours (genset / light tower): closing the work order counts as the oil change
+        // today, which also restarts the countdown if the time-based reminder is on.
+        await saveOilChangeDate(slug, localDateStr()).catch(() => {});
+      }
+    }
+  };
+
+  const addNote = async (id, text, type) => {
+    if (!text.trim()) return;
+    const trimmed = text.trim();
+    const note = { id: uid(), author: currentMechanic, text: trimmed, ts: new Date().toISOString(), type: type || 'note' };
+    if (lang === 'es') {
+      const translated = await translateText(trimmed);
+      if (translated) {
+        note.originalText = trimmed;
+        note.originalLang = 'es';
+        note.text = translated;
+      }
+    }
+    const order = orders.find((o) => o.id === id);
+    if (!order) return;
+    await patchOneOrder(id, { notes: [...(order.notes || []), note], workedOnBy: withWorkedOnBy(order) });
+  };
+
+  const updateNote = async (orderId, noteId, text) => {
+    if (!text.trim()) return;
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    await patchOneOrder(orderId, { notes: (order.notes || []).map((n) => (n.id === noteId ? { ...n, text: text.trim(), edited: true } : n)) });
+    setEditingNoteId(null);
+  };
+
+  const deleteNote = async (orderId, noteId) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    await patchOneOrder(orderId, { notes: (order.notes || []).filter((n) => n.id !== noteId) });
+  };
+
+  const saveNotePdt = async (orderId, noteId, pdtText) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    await patchOneOrder(orderId, { notes: (order.notes || []).map((n) => (n.id === noteId ? { ...n, pdtText: pdtText.trim() || null } : n)) });
+  };
+
+  const addPhotos = async (id, dataUrls) => {
+    const photos = dataUrls.map((dataUrl) => ({
+      id: uid(),
+      dataUrl,
+      author: currentMechanic,
+      ts: new Date().toISOString(),
+    }));
+    const order = orders.find((o) => o.id === id);
+    if (!order) return;
+    await patchOneOrder(id, { media: [...(order.media || []), ...photos], workedOnBy: withWorkedOnBy(order) });
+  };
+
+  const removePhoto = async (orderId, photoId) => {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    await patchOneOrder(orderId, { media: (order.media || []).filter((m) => m.id !== photoId) });
+  };
+
+  const deleteOrder = async (id) => {
+    await deleteOneOrder(id);
+    setScreen('unit');
+    setConfirmDelete(false);
+  };
+
+    if (loading || !minLoadDone || (autoSignInPending && screen === 'login')) {
+    return <LoginScreen ctx={{ pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, t, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, loadingTooLong, setLoading }} />;
+  }
+
+  // ---------- INCIDENT REPORT SIGNING LINK ----------
+  // Takes priority over everything else, including the login-recovery
+  // check below — whoever's here clicked a link to sign one specific
+  // report and was never meant to see any other part of the app, logged
+  // in or not.
+  if (signTokenValue) {
+    return <PublicSignScreen token={signTokenValue} />;
+  }
+
+  // ---------- LOGIN-RECOVERY LINK ----------
+  // Takes priority over the normal login screen whenever a valid or
+  // invalid token is present in the URL — someone arrived here from the
+  // emailed link, not through the usual sign-in flow.
+  if (loginTokenState) {
+    return (
+      <SetNewPinScreen
+        state={loginTokenState}
+        t={t}
+        onDone={async (mechanic) => {
+          localStorage.setItem('deviceMechanic', mechanic);
+          addDeviceUser(mechanic);
+          setCurrentMechanic(mechanic);
+          // Same fresh-page-load risk as the PIN-setup flow — read their
+          // real unit assignment directly rather than trusting local state
+          // that may not have finished syncing yet. Retried once, since
+          // falling back to that same local state on a single transient
+          // failure would just reproduce the exact bug this is fixing.
+          const readRealAssignment = async () => {
+            const slug = slugForMechanic(mechanic);
+            const [assignSnap, typesSnap] = await withTimeout(Promise.all([
+              firebase.database().ref('unitAssignments/' + slug).once('value'),
+              firebase.database().ref('unitTypes').once('value'),
+            ]), 4000);
+            return { realUnit: assignSnap.val() || '', realUnitTypes: typesSnap.val() || {} };
+          };
+          let landing;
+          try {
+            let result;
+            try {
+              result = await readRealAssignment();
+            } catch (e) {
+              await new Promise((r) => setTimeout(r, 1200));
+              result = await readRealAssignment();
+            }
+            landing = usesShiftScreen(jobTypeForUnit(result.realUnit, result.realUnitTypes)) ? 'shift' : 'dashboard';
+          } catch (e) {
+            landing = landingScreenFor(mechanic); // both attempts failed (genuinely offline) — fall back to local state
+          }
+          setScreen(landing);
+          setLoginTokenState(null);
+        }}
+      />
+    );
+  }
+
+  // ---------- LOGIN ----------
+  if (screen === 'login' || !currentMechanic) {
+    return (
+      <div style={{ color: COLORS.ink, minHeight: '100vh', position: 'relative', overflow: 'hidden' }} className="font-body p-6 flex flex-col items-center justify-center">
+        {FONT_STYLE}
+        <svg
+          viewBox="0 0 400 200"
+          preserveAspectRatio="xMidYMax slice"
+          style={{ position: 'absolute', bottom: 0, left: 0, width: '100%', height: '35vh', opacity: 0.12, pointerEvents: 'none' }}
+        >
+          <path d="M40 200 L40 140 L20 140 L45 90 L28 90 L55 40 L82 90 L65 90 L90 140 L70 140 L70 200 Z" fill={COLORS.accent} />
+          <path d="M130 200 L130 120 L105 120 L135 60 L114 60 L148 0 L182 60 L161 60 L191 120 L166 120 L166 200 Z" fill={COLORS.accent} />
+          <path d="M250 200 L250 130 L228 130 L255 75 L238 75 L265 25 L292 75 L275 75 L302 130 L280 130 L280 200 Z" fill={COLORS.accent} />
+          <path d="M345 200 L345 145 L327 145 L350 100 L335 100 L358 55 L381 100 L366 100 L389 145 L371 145 L371 200 Z" fill={COLORS.accent} />
+        </svg>
+        <OfflineBanner isOnline={isOnline} pendingCount={pendingWriteCount} />
+        <LowVoltageBanner lowUnits={lowVoltageUnits} />
+        <OilOverdueBanner overdueUnits={oilBannerUnits} />
+        <PinModalOverlay
+          pinModal={pinModal}
+          pinInput={pinInput}
+          setPinInput={setPinInput}
+          pinError={pinError}
+          onSubmit={submitPin}
+          onCancel={cancelPinModal}
+          onForgot={forgotPin}
+          t={t}
+        />
+        <EmailPromptOverlay
+          show={showEmailPrompt}
+          onSave={async (email) => {
+            await saveMechanicEmail(currentMechanic, email);
+            setShowEmailPrompt(false);
+          }}
+          onSkip={() => setShowEmailPrompt(false)}
+        />
+        <PushPromptOverlay
+          show={showPushPrompt}
+          mechanic={currentMechanic}
+          onEnable={async () => {
+            await registerPushNotifications(currentMechanic);
+            setShowPushPrompt(false);
+          }}
+          onSkip={() => setShowPushPrompt(false)}
+        />
+        <BiometricOfferOverlay
+          mechanic={offerBiometric}
+          onEnable={async () => {
+            const name = offerBiometric;
+            setOfferBiometric(null);
+            try {
+              await registerBiometric(name);
+            } catch (e) {
+              // ignore — user can enable it later from the board
+            }
+          }}
+          onSkip={() => setOfferBiometric(null)}
+        />
+        <div className="max-w-md w-full" style={{ position: 'relative', zIndex: 1 }}>
+          <div className="flex items-center justify-center gap-2 mb-4">
+            {[
+              { code: 'en', label: 'English' },
+              { code: 'es', label: 'Español' },
+              { code: 'pdt', label: 'Plautdietsch' },
+            ].map((l) => (
+              <button
+                key={l.code}
+                onClick={() => setLangPersist(l.code)}
+                className="font-display text-xs uppercase tracking-wider font-semibold px-3 py-2 rounded-lg"
+                style={{
+                  color: lang === l.code ? '#1B1F19' : COLORS.ink,
+                  background: lang === l.code ? COLORS.accent : COLORS.surface,
+                  border: `2px solid ${COLORS.accent}`,
+                }}
+              >
+                {l.label}
+              </button>
+            ))}
+          </div>
+          <div className="text-center mb-10">
+            <h1 className="font-display text-4xl font-bold mb-2">Harder Contracting</h1>
+            <p className="text-base" style={{ color: COLORS.inkDim }}>{t('pickYourName')}</p>
+          </div>
+
+          {mechanics.length > 0 && (() => {
+            const rememberedName = localStorage.getItem('deviceMechanic');
+            const rememberedStillExists = rememberedName && mechanics.includes(rememberedName);
+            const camp = isCampIpad();
+            const revealAll = showAllMechanics || !rememberedStillExists || camp;
+            // Only people who've actually signed in on this exact device —
+            // a shared shop tablet shouldn't show the entire company roster.
+            // New people arrive via their own invite link, never through this
+            // list. An existing employee on an unfamiliar device uses "Lost
+            // access? Get a login link" below, not a way to browse everyone.
+            const deviceUsers = getDeviceUsers().filter((m) => mechanics.includes(m));
+            const namesToShow = (camp && campShowEveryone) || deviceUsers.length === 0 ? mechanics : deviceUsers;
+            return (
+              <div className="mb-8">
+                {camp && (
+                  <div className="rounded-lg p-3 mb-4 text-center" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
+                    <p className="font-display font-bold uppercase tracking-wide" style={{ color: COLORS.accent }}>🏕️ Camp iPad</p>
+                    <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>Tap your name and enter your PIN. Your clock keeps running after you sign out.</p>
+                  </div>
+                )}
+                <p className="font-display text-xs uppercase tracking-wider mb-3 block" style={{ color: COLORS.inkDim }}>
+                  {revealAll ? t('tapToSignIn') : t('welcomeBack')}
+                </p>
+                {revealAll ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    {namesToShow.map((m) => (
+                      <button
+                        key={m}
+                        onClick={() => handleMechanicTap(m)}
+                        className="rounded-lg px-4 py-5 font-medium text-center focus:outline-none focus:ring-2 transition-all hover:scale-105 active:scale-95 relative"
+                        style={{ background: COLORS.surface, border: `2px solid ${COLORS.line}`, color: COLORS.ink }}
+                      >
+                        {m}
+                        {!!localStorage.getItem('webauthn_cred_' + m) && (
+                          <span className="absolute top-1.5 right-2 text-xs" title="Face ID / Touch ID available">🔓</span>
+                        )}
+                      </button>
+                    ))}
+                    {camp && deviceUsers.length > 0 && (
+                      <button onClick={() => setCampShowEveryone((v) => !v)} className="col-span-2 text-center text-xs underline mt-1" style={{ color: COLORS.inkDim }}>
+                        {campShowEveryone ? 'Show only people who use this iPad' : "Don't see your name? Show everyone"}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div>
+                    <button
+                      onClick={() => handleMechanicTap(rememberedName)}
+                      className="w-full rounded-lg px-4 py-6 font-display font-bold text-xl text-center focus:outline-none focus:ring-2 transition-all hover:scale-105 active:scale-95 relative"
+                      style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}`, color: COLORS.ink }}
+                    >
+                      {rememberedName}
+                      {!!localStorage.getItem('webauthn_cred_' + rememberedName) && (
+                        <span className="absolute top-2 right-3 text-sm" title="Face ID / Touch ID available">🔓</span>
+                      )}
+                    </button>
+                    <button
+                      onClick={() => setShowAllMechanics(true)}
+                      className="w-full text-center text-xs underline mt-3"
+                      style={{ color: COLORS.inkDim }}
+                    >
+                      {t('notYouSwitchUser')}
+                    </button>
+                  </div>
+                )}
+                <div className="h-px my-6" style={{ background: COLORS.line }} />
+              </div>
+            );
+          })()}
+
+          {inviteTokenState === 'invalid' && (
+            <div className="rounded-lg p-5 shop-card" style={{ background: COLORS.surface, border: `2px dashed #E07A5F` }}>
+              <p className="text-sm" style={{ color: '#E07A5F' }}>
+                That invite link is invalid or has expired. Ask your admin to send you a fresh one.
+              </p>
+            </div>
+          )}
+
+          <div className="text-center mt-4">
+            {!showLostAccess ? (
+              <button
+                onClick={() => setShowLostAccess(true)}
+                className="text-xs underline"
+                style={{ color: COLORS.inkDim }}
+              >
+                {t('lostAccess')} {t('getLoginLink')}
+              </button>
+            ) : lostAccessSubmitted ? (
+              <p className="text-sm rounded-lg p-4" style={{ background: COLORS.surface, color: COLORS.inkDim, border: `1px solid ${COLORS.line}` }}>
+                {t('lostAccessSubmitted')}
+              </p>
+            ) : (
+              <div className="rounded-lg p-5 text-left" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+                <p className="font-display text-sm uppercase tracking-wide mb-2" style={{ color: COLORS.accent }}>{t('getLoginLink')}</p>
+                <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>{t('lostAccessHelper')}</p>
+                <input
+                  type="email"
+                  value={lostAccessEmail}
+                  onChange={(e) => setLostAccessEmail(e.target.value)}
+                  placeholder={t('lostAccessEmailPlaceholder')}
+                  className="w-full rounded-lg px-4 py-2 text-base mb-3 focus:outline-none focus:ring-2"
+                  style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                />
+                <Btn onClick={requestLoginLink} disabled={lostAccessSubmitting || !lostAccessEmail.trim()}>
+                  {lostAccessSubmitting ? '…' : t('sendLink')}
+                </Btn>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- ONBOARDING TRAINING GATE ----------
+  // Blocks every other screen until whatever training an admin assigned
+  // at invite time (see requiredTraining / the invite form's checklist)
+  // is done — passed for a quiz course (WHMIS/TDG), watched for a
+  // noQuiz job-hazard video. Sits after the login gate and before every
+  // `screen === '...'` check below, so it applies no matter what screen
+  // is set. The one exception is being mid-course on something that's
+  // actually still pending — that needs the real 'safety' screen to
+  // render underneath so the video/quiz player itself can show; this
+  // gate reappears automatically once they finish or back out of it.
+  const onboardingPending = pendingRequiredTrainingFor(currentMechanic);
+  const inOnboardingCourse = selectedCourse && onboardingPending.includes(selectedCourse);
+  if (onboardingPending.length > 0 && !inOnboardingCourse) {
+    return (
+      <div style={{ color: COLORS.ink, minHeight: '100vh' }} className="font-body p-6">
+        {FONT_STYLE}
+        <div className="max-w-md mx-auto pt-8">
+          <p className="font-display text-xl font-bold mb-1">Welcome, {currentMechanic}</p>
+          <p className="text-sm mb-6" style={{ color: COLORS.inkDim }}>Before you can get into the app, finish the training below — it only takes a few minutes.</p>
+          <div className="space-y-2 mb-8">
+            {onboardingPending.map(renderTrainingListItem)}
+          </div>
+          <button
+            onClick={async () => {
+              const keepSession = !!localStorage.getItem('webauthn_cred_' + currentMechanic);
+              if (!keepSession) { await firebase.auth().signOut().catch(() => {}); }
+              setCurrentMechanic(null);
+              setScreen('login');
+            }}
+            className="text-xs uppercase tracking-wide"
+            style={{ color: COLORS.inkDim }}
+          >
+            Log out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- DASHBOARD ----------
+    if (screen === 'dashboard') {
+    return <DashboardScreen ctx={{ searchQuery, orders, lang, getAssignedMechanics, isOnBoard, setActiveUnit, setActiveOrderId, setScreen, setConfirmDelete, t, pullOffBoard, showFireworks, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, showClockInPrompt, setShowClockInPrompt, clockIn, isAdmin, isForeman, isSafety, setShowSidebar, trainingMatrix, setTrainingMatrixExpanded, setEditingTrainingPersonId, showSidebar, productionShifts, usesShiftScreen, jobTypeFor, admins, hasBoardAccess, todaysJobChoice, altListFor, setExpandedAdmin, setCurrentMechanic, openEntry, openProductionShift, setSearchQuery, showDone, setShowDone, pullOntoBoard, scanningReceipt, handleScanReceipt, setShowAddOrder, showAddOrder, mechanics, units, setScanReviewData, createOrder, scanReviewData, samsaraHoursFor }} />;
+  }
+
+  // "Add a missed day" for the signed-in person. Machine operators get the
+  // production form (machine, block, numbers, downtime & deficiencies);
+  // everyone else keeps the plain clock-in / clock-out form.
+  const selfMissedDayProps = (onDone) => {
+    if (jobTypeFor(currentMechanic) !== 'production') return {};
+    return {
+      groupedEmployeeOptions: [{ label: 'You', names: [currentMechanic] }],
+      jobTypeFor,
+      assignedUnitFor,
+      unitTypesMap: unitTypes,
+      unitOptions: groupedUnitOptions(),
+      blocks,
+      askExtra: true,
+      onSubmitProduction: async (employeeName, date, startLocal, endLocal, machine, block, numbers, setError, downtimes, extraTasks, segments) => {
+        if (!endLocal) { setError('Put in the time you finished too.'); return; }
+        if (isDayLocked(date)) { setError("That day is locked (more than 7 days ago) — ask admin to add this one for you."); return; }
+        let endFixed = endLocal;
+        if (new Date(endLocal) <= new Date(startLocal)) { // finished after midnight
+          const d = new Date(endLocal); d.setDate(d.getDate() + 1);
+          endFixed = isoToLocalInput(d.toISOString());
+        }
+        if (new Date(endFixed) > new Date(Date.now() + 60000)) { setError("That finish time hasn't happened yet."); return; }
+        const clash = productionShifts.some((x) => x.employee === currentMechanic && x.start && x.end && new Date(x.start) < new Date(endFixed) && new Date(x.end) > new Date(startLocal));
+        if (clash) { setError('You already have a shift recorded during those hours.'); return; }
+        await addManualProductionShift(currentMechanic, date, startLocal, endFixed, machine, block, numbers, downtimes, extraTasks, segments);
+        onDone();
+      },
+    };
+  };
+
+  // ---------- MACHINES (grouped by unit) ----------
+    if (screen === 'machines') {
+    return <MachinesScreen ctx={{ orders, showFireworks, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, t, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, setScreen, landingScreenFor, setShowAddUnit, showDone, setShowDone, showAddUnit, newUnitName, setNewUnitName, addUnit, newUnitTypeDraft, setNewUnitTypeDraft, SUPPORT_TYPE_LABELS, MACHINE_TYPE_LABELS, units, setActiveUnit }} />;
+  }
+
+
+  // ---------- TIME CLOCK ----------
+  // ---------- SHIFT (unified — routes by job type) ----------
+    if (screen === 'shift') {
+    return <ShiftScreen ctx={{ todaysJobChoice, jobTypeForValue, jobTypeFor, currentMechanic, assignedUnitFor, showPreTripForm, units, unitTypes, preTripTrailerOnly, unitPlates, setShowPreTripForm, setPreTripTrailerOnly, submitPreTripInspection, showInspectionMode, driverLogs, preTripInspections, setShowInspectionMode, driverDocuments, permitRenewalStatus, setScreen, todayStr, timesheets, openEntry, cookDate, cookNotes, showSidebar, setShowSidebar, isForeman, isAdmin, isSafety, productionShifts, setExpandedAdmin, setCurrentMechanic, t, cookFixOut, setCookFixOut, cookClockOut, receipts, savingReceipt, submitReceipt, setCookDate, setCookNotes, setCookMsg, timeClockActionPending, saveCookDay, cookMsg, openProductionShift, usesShiftScreen, admins, hasBoardAccess, altListFor, trainingMatrix, setTrainingMatrixExpanded, setEditingTrainingPersonId, isDayLocked, patchOneProductionShift, needsExtraAnswer, dayExtraTasks, checkClockInMatchesLog, endMachineTrack, checkingShift, hasAltRole, setUnitPicker, startProductionShift, unitPickerNode, patchOpenProductionShift, startDowntime, endDowntime, downtimeActionPending, mechanics, reportDeficiency, roleFor, MACHINE_TYPE_LABELS, blocks, newBlockText, setNewBlockText, addBlock, setShowSwitchBlock, addExtraTask, removeExtraTask, editExtraTask, altOptionsFor, setShowSwitchMachine, attemptProductionClockOut, showSwitchBlock, quickSwitchBlock, newSwitchBlockText, setNewSwitchBlockText, showSwitchMachine, quickSwitchMachine, samsaraDiagnostics, openDriverLog, myHomeTerminal, savePlateForUnit, saveMyHomeTerminal, startDriverLog, addDriverStatusChange, endDriverLog, updateDriverStatusChange, hasValidInspection, latestInspectionFor, openPreTripForm, addDriverDocument, deleteDriverDocument, renameDriverDocument, uploadingDriverDoc, driverLogApprovals, updateDriverLog, addMissedStatusChange, removeDriverStatusChange, backfillOffDutyDriverLogs, showProductionClockOutReview, pendingSwitchMachine, confirmMachineSwitch, confirmProductionClockOut, setShowProductionClockOutReview, setPendingSwitchMachine, showAddMissedDay, selfMissedDayProps, setShowAddMissedDay, campStateRef, addManualEntry, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift }} />;
+  }
+
+    if (screen === 'timeclock') {
+    return <TimeclockScreen ctx={{ timesheets, currentMechanic, openEntry, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, showSidebar, setShowSidebar, usesShiftScreen, jobTypeFor, admins, hasBoardAccess, todaysJobChoice, altListFor, setScreen, isForeman, isAdmin, isSafety, productionShifts, setExpandedAdmin, setCurrentMechanic, t, landingScreenFor, receipts, savingReceipt, submitReceipt, patchOneTimesheetEntry, checkingShift, hasAltRole, setUnitPicker, clockIn, timeClockActionPending, unitPickerNode, endLunch, startLunch, attemptClockOut, lunchPrompt, setLunchPrompt, setPendingClockOutSkippedLunch, pendingClockOutSkippedLunch, clockOut, addTimesheetJob, removeTimesheetJob, showAddMissedDay, selfMissedDayProps, setShowAddMissedDay, isDayLocked, addManualEntry, mySummaryStart, setMySummaryStart, mySummaryEnd, setMySummaryEnd, editingEntryId, setEditingEntryId, updateTimesheetEntry, deleteTimesheetEntry }} />;
+  }
+
+  // ---------- MY TIMESHEETS (everyone: see + fix your own timecards) ----------
+    if (screen === 'prodChart' && isAdmin) {
+    return <ProdChartScreen ctx={{ productionShifts, unitTypes, setScreen, landingScreenFor, currentMechanic, isOnline, pendingWriteCount }} />;
+  }
+
+    if (screen === 'bankedHours') {
+    return <BankedHoursScreen ctx={{ productionShifts, currentMechanic, isOnline, pendingWriteCount, setScreen, landingScreenFor, patchOneProductionShift, isAdmin, isSafety }} />;
+  }
+
+    if (screen === 'myTimesheets') {
+    return <MyTimesheetsScreen ctx={{ todayStr, timesheets, currentMechanic, productionShifts, openEntry, openProductionShift, isOnline, pendingWriteCount, setScreen, landingScreenFor, t, fixOutEntryVal, setFixOutEntryVal, patchOneTimesheetEntry, fixOutShiftVal, setFixOutShiftVal, patchOneProductionShift, unitTypes, endMachineTrack, showAddMissedDay, selfMissedDayProps, setShowAddMissedDay, isDayLocked, addManualEntry, isAdmin, editingEntryId, setEditingEntryId, updateTimesheetEntry, deleteTimesheetEntry, addTimesheetJob, removeTimesheetJob, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift, units }} />;
+  }
+
+  // ---------- TIMESHEETS (admin only) ----------
+  const olderButton = (seesEveryone && !isLowData()) ? (
+    historyAll
+      ? <p className="text-xs my-2" style={{ color: COLORS.inkDim }}>All history loaded.</p>
+      : <div className="my-2"><Btn variant="ghost" onClick={() => setOlderWeeks(olderWeeks + 1)}>Load older (showing since {shiftStart.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })})</Btn></div>
+  ) : null;
+
+  if (screen === 'approvals') {
+    if (!isAdmin && !isSafety) {
+      return (
+        <div style={{ background: COLORS.bg, color: COLORS.ink, minHeight: '100vh' }} className="font-body p-5 sm:p-8 flex items-center justify-center">
+          {FONT_STYLE}
+          <div className="text-center">
+            <p className="font-display text-lg font-bold mb-4">Admins only</p>
+            <Btn onClick={() => setScreen(landingScreenFor(currentMechanic))}>Back to board</Btn>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <React.Fragment>
+      <ApprovalsPage
+        items={approvalItems}
+        selectedId={approvalSelectedId}
+        onSelect={setApprovalSelectedId}
+        showApproved={showApprovedItems}
+        onToggleShowApproved={() => setShowApprovedItems((v) => !v)}
+        onApprove={approveItem}
+        onUnapprove={unapproveItem}
+        onBack={() => setScreen(approvalsFrom || 'team')}
+        renderEditor={(item) => {
+          if (item.kind === 'ts') {
+            return (
+              <TimesheetEntryCard
+                key={item.id}
+                entry={item.raw}
+                locked={false}
+                canEdit={true}
+                isEditing={true}
+                onEdit={() => {}}
+                onCancelEdit={() => {}}
+                onSave={(patch) => updateTimesheetEntry(item.id, patch)}
+                onDelete={() => deleteTimesheetEntry(item.id)}
+                onAddJob={addTimesheetJob}
+                onRemoveJob={removeTimesheetJob}
+                isAdmin={isAdmin || isSafety}
+                onConfirmHours={(val) => updateTimesheetEntry(item.id, { hoursConfirmedGood: val })}
+              />
+            );
+          }
+          if (item.kind === 'prod') {
+            return (
+              <div className="space-y-3">
+                <DayReceipts name={item.raw.employee} date={localDateFromIso(item.raw.start || item.raw.end)} />
+                {(item.raws || [item.raw]).map((sh) => (
+                  <ProductionShiftEditCard
+                    key={sh.id}
+                    shift={sh}
+                    unitTypes={unitTypes}
+                    units={units}
+                    onCancel={() => {}}
+                    onSave={(patch) => updateProductionShift(sh.id, patch)}
+                    onDelete={() => deleteProductionShift(sh.id)}
+                    isAdmin={isAdmin || isSafety}
+                  />
+                ))}
+              </div>
+            );
+          }
+          return (
+            <DriverLogEditCard
+              key={item.id}
+              log={item.raw}
+              trailers={trailersForLog(item.raw, driverLogs, preTripInspections, unitPlates)}
+              isWeekApproved={() => false}
+              onCloseLog={adminCloseDriverLog}
+              onSplitLog={adminSplitDriverLog}
+              onSave={(patch) => updateDriverLog(item.id, patch)}
+              onDelete={() => deleteDriverLog(item.id)}
+              onAddMissed={(status, time, note) => addMissedStatusChange(item.id, status, time, note)}
+              onUpdateChange={(changeId, patch) => updateDriverStatusChange(item.id, changeId, patch)}
+              onRemoveChange={(changeId) => removeDriverStatusChange(item.id, changeId)}
+              onCancel={() => {}}
+              isAdmin={isAdmin || isSafety}
+            />
+          );
+        }}
+      />
+      <div style={{ background: COLORS.bg }} className="px-5 pb-6">{olderButton}</div>
+      </React.Fragment>
+    );
+  }
+
+    if (screen === 'timesheets') {
+    return <TimesheetsScreen ctx={{ isAdmin, isSafety, setScreen, landingScreenFor, currentMechanic, timesheets, tsFilterMechanic, tsFilterStart, tsFilterEnd, todayStr, tsWeekOffset, productionShifts, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, t, setShowTimesheetMigration, sinceLabel, setTsWeekOffset, openApprovalsPage, screen, approvalPendingCount, timesheetSettings, showAddMissedDayAdmin, mechanics, addManualEntry, setShowAddMissedDayAdmin, setTsFilterMechanic, setTsFilterStart, setTsFilterEnd, exportTimesheetsFullMonth, olderButton, editingEntryId, setEditingEntryId, updateTimesheetEntry, deleteTimesheetEntry, addTimesheetJob, removeTimesheetJob, showTimesheetMigration }} />;
+  }
+
+  // ---------- TEAM (admin only) ----------
+  if (screen === 'timesheets' || screen === 'team') {
+    setScreen('admin');
+    return null;
+  }
+
+  // ---------- ADMIN (consolidated: team, payroll, production, billing) ----------
+    if (screen === 'admin') {
+    return <AdminScreen ctx={{ isAdmin, isForeman, isSafety, setScreen, landingScreenFor, currentMechanic, timesheets, tsFilterMechanic, tsFilterStart, tsFilterEnd, productionShifts, todayStr, tsWeekOffset, groupedEmployees, unitTypes, MACHINE_TYPE_LABELS, units, driverLogWeekOffset, driverLogs, preTripInspections, isOnline, pendingWriteCount, lowVoltageUnits, approvalChangedCount, openApprovalsPage, screen, approvalItems, oilBannerUnits, showSidebar, setShowSidebar, usesShiftScreen, jobTypeFor, admins, hasBoardAccess, todaysJobChoice, altListFor, setExpandedAdmin, setCurrentMechanic, t, trainingMatrix, setTrainingMatrixExpanded, setEditingTrainingPersonId, expandedAdmin, inviteNameDraft, setInviteNameDraft, inviteEmailDraft, setInviteEmailDraft, inviteRoleDraft, setInviteRoleDraft, addingUnitAtInvite, inviteUnitDraft, setAddingUnitAtInvite, setInviteUnitDraft, groupedUnitOptions, newInviteUnitName, setNewInviteUnitName, newInviteUnitType, setNewInviteUnitType, SUPPORT_TYPE_LABELS, inviteTrainingDraft, setInviteTrainingDraft, setGeneratingInvite, persistMeta, mechanics, generateInvite, setGeneratedInviteLink, generatingInvite, generatedInviteLink, boardAccess, boardDraft, boardByDefault, setBoardDraft, boardSaveFailed, expandedEmployee, setExpandedEmployee, roleFor, setRoleFor, assignedUnitFor, setAssignedUnit, setAltJobsDropdownOpen, altJobsDropdownOpen, toggleAltAssignedUnit, mechanicEmails, pendingRequiredTrainingFor, skipRequiredTraining, setEditingTrainingFor, editingTrainingFor, assignedTraining, toggleAssignedTraining, showRemoveConfirm, removeMechanic, setShowRemoveConfirm, authMigrated, clearAuthMigration, setEditingScheduleFor, editingScheduleFor, mechanicSchedules, sinceLabel, setShowTimesheetMigration, setTsWeekOffset, approvalPendingCount, showAddMissedDayAdmin, blocks, addManualEntry, setShowAddMissedDayAdmin, addManualProductionShift, patchOneTimesheetEntry, saveOneTimesheetEntry, setTsFilterMechanic, setTsFilterStart, setTsFilterEnd, exportTimesheetsFullMonth, olderButton, editingEntryId, setEditingEntryId, updateTimesheetEntry, deleteTimesheetEntry, addTimesheetJob, removeTimesheetJob, editingShiftId, setEditingShiftId, updateProductionShift, deleteProductionShift, driverDocuments, permitRenewalStatus, addDriverDocument, deleteDriverDocument, renameDriverDocument, uploadingDriverDoc, removeDriverEntirely, setDriverLogWeekOffset, expandedDriverFolder, setExpandedDriverFolder, unitPlates, editingDriverLogId, adminCloseDriverLog, adminSplitDriverLog, updateDriverLog, setEditingDriverLogId, deleteDriverLog, addMissedStatusChange, updateDriverStatusChange, removeDriverStatusChange, approvalStateById, expandedPreTripUnitFolder, setExpandedPreTripUnitFolder, expandedPreTripId, setExpandedPreTripId, deletePreTripInspection, productionSettings, persistProductionSettings, showTimesheetMigration }} />;
+  }
+
+  // ---------- UNIT NUMBERS ---------- (moved out of the Admin accordion
+  // to its own screen, reachable straight from the ☰ menu)
+    if (screen === 'units') {
+    return <UnitsScreen ctx={{ isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, showSidebar, setShowSidebar, currentMechanic, isAdmin, isSafety, isForeman, productionShifts, usesShiftScreen, jobTypeFor, admins, hasBoardAccess, todaysJobChoice, altListFor, setScreen, setExpandedAdmin, setCurrentMechanic, t, units, editingUnitName, renamedUnitText, setRenamedUnitText, renameUnit, setEditingUnitName, unitTypes, setUnitType, SUPPORT_TYPE_LABELS, MACHINE_TYPE_LABELS, editingPlateForUnit, plateDraftText, setPlateDraftText, setEditingPlateForUnit, unitPlates, unitIconOverrides, machineIconOverrides, uploadingUnitIconSlug, iconUploadPct, uploadUnitIcon, resetUnitIcon, VEHICLE_UNIT_TYPES, setEditingDriversForUnit, editingDriversForUnit, vehicleDriverAssignments, mechanics, toggleVehicleDriver, samsaraDiagnostics, setEditingOilBaselineForUnit, editingOilBaselineForUnit, oilChangeDates, oilReminders, oilManualHours, setManualOilChange, oilChangeBaselines, setOilChangeBaseline, voltageMonitoringDisabled, toggleVoltageMonitoring, showAddUnit, newUnitName, setNewUnitName, newUnitTypeDraft, newUnitPlate, setNewUnitPlate, setNewUnitTypeDraft, addUnit, setShowAddUnit }} />;
+  }
+
+  // ---------- BLOCK NUMBERS ---------- (moved out of the Admin accordion
+  // to its own screen, reachable straight from the ☰ menu)
+    if (screen === 'blocks') {
+    return <BlocksScreen ctx={{ isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, showSidebar, setShowSidebar, currentMechanic, isAdmin, isSafety, isForeman, productionShifts, usesShiftScreen, jobTypeFor, admins, hasBoardAccess, todaysJobChoice, altListFor, setScreen, setExpandedAdmin, setCurrentMechanic, t, blocks, unitTypes, persistBlocks, MACHINE_TYPE_LABELS, addingBlock, newBlockText, setNewBlockText, addBlock, setAddingBlock }} />;
+  }
+
+  // ---------- MAPS ----------
+    if (screen === 'maps') {
+    return <MapsScreen ctx={{ maps, localMaps, mapFolders, pickerFolderId, selectedMapId, liveFleetPositions, unitTypes, unitIconOverrides, machineIconOverrides, machineTracks, isAdmin, hiddenOpenTrackIds, shownTrackIds, productionShifts, mapUnit, areaUnit, myLiveLocation, personalTrackingOn, personalTrackPoints, setPersonalTrackingOn, setPersonalTrackPoints, setLinePoints, setPendingLineSubmit, isForeman, setShowManageMaps, gestureMapViewportRef, pencilMode, placingPin, measureMode, calibratingMap, setViewingMachineName, currentMapImageSrc, mapTerrain, reloadCurrentMapImage, mapPins, canSeePin, mapLines, canSeeLine, measureKind, linePoints, setPendingCalibrationPixel, setPendingPinPosition, setPlacingPin, pencilStrokes, setPencilStrokes, setViewingPinId, setViewingLineId, setViewingTrackId, setViewingIdleStop, setScreen, landingScreenFor, currentMechanic, t, setMapTerrainOpen, mapTerrainOpen, setMapTerrain, calibrationPointIndex, setMeasureMode, setAreaUnitPref, setShowMapPicker, pinLongPressFiredRef, pinLongPressTimerRef, setShowPinTypePicker, setPencilMode, selectedPinType, setShowMapToolsMenu, showMapPicker, setPickerFolderId, mapQuery, setMapQuery, setSelectedMapId, showPinTypePicker, setSelectedPinType, canEditPinIcon, setPinTypeEdit, pinTypeEdit, savePinType, showMapToolsMenu, shareGeoreferencedMap, shareCurrentMapImage, setMeasureKind, setCalibratingMap, setCalibrationPointIndex, clearMapRefPoints, setShowMapSettings, setShowMachineTracksPanel, viewingIdleStop, viewingTrackId, showMachineTracksPanel, tracksOn, setTracksOn, showOlderTracks, olderStatus, setShownTrackIds, setHiddenOpenTrackIds, setShowOlderTracks, archivedIdsRef, setOlderReload, showMapSettings, setMapUnitPref, showManageMaps, addMap, setMapPublic, setMapAsDefault, deleteMap, uploadMapPdf, uploadingMapPdf, shareMapPdf, addLocalMapFromFile, deleteLocalMap, shareLocalMapWithCrew, patchOneMap, addMapFolder, renameMapFolder, deleteMapFolder, moveMapToFolder, addingLocalMap, pendingCalibrationPixel, setMapRefPoint, viewingMachineName, VEHICLE_UNIT_TYPES, vehicleDriverAssignments, samsaraDiagnostics, is12VoltUnit, voltageMonitoringDisabled, pendingPinPosition, addMapPin, pendingLineSubmit, addMapLine, viewingPinId, canManagePin, shareNames, shareMapPin, deleteMapPin, setMapPinPublic, viewingLineId, canManageLine, shareMapLine, deleteMapLine, setMapLinePublic }} />;
+  }
+
+    if (screen === 'highwayMap') {
+    return <HighwayMapScreen ctx={{ setPersonalTrackingOn, personalTrackPoints, setPersonalTrackPoints, setHighwayPendingLineSubmit, setScreen, landingScreenFor, currentMechanic, t, directionsDestination, setDirectionsDestination, setRouteInfo, setPickingDestination, pickingDestination, isAdmin, isForeman, setPlacingHighwayPin, placingHighwayPin, routeInfo, highwayMapRef, highwayLocations, machinePositions, highwayFollowing, setHighwayFollowing, myLiveLocation, highwayLines, canSeeHighwayLine, personalTrackingOn, setPendingHighwayPosition, setViewingMachineName, setViewingHighwayLocationId, setViewingHighwayLineId, highwayPendingLineSubmit, addHighwayLine, viewingHighwayLineId, mapUnit, canManageHighwayLine, deleteHighwayLine, setHighwayLinePublic, pendingHighwayPosition, addHighwayLocation, viewingHighwayLocationId, deleteHighwayLocation, viewingMachineName, productionShifts, unitTypes, VEHICLE_UNIT_TYPES, vehicleDriverAssignments, samsaraDiagnostics, is12VoltUnit, voltageMonitoringDisabled }} />;
+  }
+
+  // ---------- CHECKLIST TEMPLATES ----------
+    if (screen === 'settings') {
+    return <SettingsScreen ctx={{ currentMechanic, pushTokens, setScreen, landingScreenFor, t, isAdmin, pushMessages, timesheetSettings, startChangePin, toggleBiometric }} />;
+  }
+
+    if (screen === 'pdtTranslations') {
+    return <PdtTranslationsAppScreen ctx={{ isAdmin, isSafety, setScreen, landingScreenFor, currentMechanic, t, customPdtStrings, customPdtJokes, persistCustomPdtStrings, persistCustomPdtJokes }} />;
+  }
+
+    if (screen === 'safety') {
+    return <SafetyScreen ctx={{ isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, setScreen, landingScreenFor, currentMechanic, t, nearMissRequests, fillingNearMissRequestId, submittingNearMiss, setFillingNearMissRequestId, setSubmittingNearMiss, submitNearMissReport, trainingRecords, setCertSignatureDraft, certSignatureDraft, signTrainingCertAsEmployee, pendingAssignedTrainingFor, renderTrainingListItem, isAdmin, isSafety, isForeman, safetyDocs, expandedSafetyCategory, setExpandedSafetyCategory, woodlandsUrl, editingWoodlandsUrl, woodlandsUrlDraft, setWoodlandsUrlDraft, saveWoodlandsUrl, setEditingWoodlandsUrl, woodlandsUrlSetting, openSafetyDoc, openingSafetyDocId, handleSafetyDocAction, safetyDocActionBusy, deleteSafetyDoc, showAddSafetyDoc, uploadingSafetyDoc, setShowAddSafetyDoc, addSafetyDoc, showScanSafetyDoc, setShowScanSafetyDoc, safetyCategoryOrder, documentsFolderExpanded, setDocumentsFolderExpanded, emergencyContactsExpanded, setEmergencyContactsExpanded, setEmergencyContactsEditMode, emergencyContactsEditMode, emergencyContacts, reorderEmergencyContacts, updateEmergencyItem, removeEmergencyItem, addEmergencyHeader, addEmergencyContactRow, selectedJobHazard, jobHazardsExpanded, setJobHazardsExpanded, setSelectedJobHazard, setTrainingExpanded, setSelectedCourse, setQuizAnswers, setQuizResult, setVideoSlideIndex, startQuizSession, setCourseStage, playTrainingSlide, selectedCourse, trainingExpanded, isTrainingCourseComplete, courseStage, autoplayedSlideRef, sessionCheckpointQuestions, videoSlideIndex, quizAnswers, stopTrainingSpeech, markVideoWatched, submitTrainingQuiz, machineIconOverrides, setVideoCaptionsOn, videoCaptionsOn, audioDebugMsg, videoSpeaking, pauseTrainingSpeech, videoPaused, resumeTrainingSpeech, sessionQuiz, sessionQuizOrder, quizResult, signTrainingCertAsEmployer, trainingMatrixExpanded, setTrainingMatrixExpanded, editingTrainingPersonId, trainingMatrix, mechanics, requiredTraining, assignedTraining, videoWatched, submittingTrainingPerson, setEditingTrainingPersonId, deleteTrainingPerson, setSubmittingTrainingPerson, saveTrainingPerson, matrixHeaders, saveMetaEntry, importingTrainingMatrix, setImportingTrainingMatrix, matrixDrag, matrixSuppressClickRef, matrixPress, safetyInspectionType, inspectionsExpanded, setInspectionsExpanded, viewingSafetyInspectionId, editingFuelTankUnit, newYardInspectionOpen, newVehicleInspectionOpen, newEquipmentInspectionOpen, safetyInspections, inspectionChecklistOrder, fuelTankDueSoonUnits, setSafetyInspectionType, setSafetyInspectionSite, setNewYardInspectionOpen, setViewingSafetyInspectionId, reviewSafetyInspection, updateSafetyInspectionItem, deleteSafetyInspection, submittingSafetyInspection, setSubmittingSafetyInspection, submitSafetyInspection, setChecklistItemsExpanded, checklistItemsExpanded, setNewVehicleInspectionOpen, campUnits, unitTabs, setUnitTab, deleteInspectionUnit, setNewEquipmentInspectionOpen, setEditingFuelTankUnit, setAddingFuelTankUnit, toggleFuelTankReminders, fuelTankRemindersPaused, fuelTankMonth, campTanks, setSafetyInspections, setFuelTankMonth, fuelTankLedgerUnits, removeFuelTankUnit, setFuelTankSubsOpen, fuelTankSubcontractors, fuelTankSubUnitKeys, fuelTankSubsOpen, removeSubcontractor, subUnitKey, removeSubcontractorUnit, addingSubUnitFor, newSubUnitName, setNewSubUnitName, addSubcontractorUnit, setAddingSubUnitFor, addingSubcontractor, newSubcontractorName, setNewSubcontractorName, addSubcontractor, setAddingSubcontractor, addingFuelTankUnit, newFuelTankUnitName, setNewFuelTankUnitName, addFuelTankExtraUnit, workerOrientationType, workerOrientationExpanded, setWorkerOrientationExpanded, workerOrientations, setWorkerOrientationType, setNewWorkerOrientationOpen, setViewingWorkerOrientationId, viewingWorkerOrientationId, deleteWorkerOrientation, newWorkerOrientationOpen, submittingWorkerOrientation, setSubmittingWorkerOrientation, submitWorkerOrientation, incidentReportingExpanded, setIncidentReportingExpanded, reportingQuickIncident, submittingQuickIncident, setReportingQuickIncident, setSubmittingQuickIncident, submitIncidentReport, incidentReports, viewingIncidentReportId, incidentReportActionBusy, setViewingIncidentReportId, addIncidentReportSignature, setIncidentReportStatus, followUpIncidentReport, handleIncidentReportAction, createIncidentSignRequest, deleteIncidentReport, newIncidentReportOpen, submittingIncidentReport, setNewIncidentReportOpen, setSubmittingIncidentReport, setShowRequestNearMiss, showRequestNearMiss, requestNearMissTarget, setRequestNearMissTarget, sendingNearMissRequest, setSendingNearMissRequest, sendNearMissRequest, safetyAccordionOrder }} />;
+  }
+
+  // Read-only "what does each employee see" page. Only for DIAGNOSTICS_OWNER; nothing here writes anything.
+    if (screen === 'diagnostics') {
+    return <DiagnosticsScreen ctx={{ currentMechanic, setScreen, landingScreenFor, setStuckStatus, productionShifts, setStuckTracks, stuckTracks, mechanics, diagSearch, admins, roleFor, assignedUnitFor, unitTypes, jobTypeFor, usesShiftScreen, altListFor, timesheets, driverLogs, VEHICLE_UNIT_TYPES, hoursUntilInspectionExpires, hasValidInspection, isOnline, pendingWriteCount, stuckStatus, groupedUnitOptions, diagExampleChoice, setDiagExampleChoice, startViewAsExample, setDiagSearch, diagExpanded, setDiagExpanded, SUPPORT_TYPE_LABELS, MACHINE_TYPE_LABELS, startViewAs }} />;
+  }
+
+    if (screen === 'oilChanges') {
+    return <OilChangesScreen ctx={{ productionSettings, units, samsaraDiagnostics, unitTypes, oilChangeDates, timedOilInfo, orders, oilChangeBaselines, showOilNoData, isOnline, pendingWriteCount, setScreen, landingScreenFor, currentMechanic, oilExpandedUnit, setOilExpandedUnit, createOilChangeOrder, oilManualHours, oilReminders, setManualOilChange, setOilChangeBaseline, setShowOilNoData }} />;
+  }
+
+    if (screen === 'checklists') {
+    return <ChecklistsScreen ctx={{ showFireworks, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, t, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, setScreen, landingScreenFor, setShowNewTemplate, showNewTemplate, addTemplate, templates, editingTemplateId, setEditingTemplateId, updateTemplate, lang, setPdtEditingTemplateId, pdtEditingTemplateId, setConfirmDeleteTemplate, confirmDeleteTemplate, updateTemplatePdt, deleteTemplate }} />;
+  }
+
+  // ---------- UNIT VIEW ----------
+    if (screen === 'unit') {
+    return <UnitScreen ctx={{ orders, activeUnit, showFireworks, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, t, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, setScreen, landingScreenFor, setShowAddOrder, showAddOrder, mechanics, units, createOrder, samsaraHoursFor, showDone, setShowDone, setActiveOrderId, setConfirmDelete, lang, getAssignedMechanics }} />;
+  }
+
+  // ---------- ORDER DETAIL ----------
+    if (screen === 'order') {
+    return <OrderScreen ctx={{ orders, activeOrderId, setScreen, showFireworks, isOnline, pendingWriteCount, lowVoltageUnits, oilBannerUnits, pinModal, pinInput, setPinInput, pinError, submitPin, cancelPinModal, forgotPin, t, showEmailPrompt, currentMechanic, setShowEmailPrompt, showPushPrompt, setShowPushPrompt, offerBiometric, setOfferBiometric, activeUnit, isAdmin, lang, getAssignedMechanics, getChecklists, setPdtEditingDescription, updateOrder, pdtEditingDescription, setShowFireworks, editingOrderChecklistId, setEditingOrderChecklistId, updateOrderChecklist, setPdtEditingChecklistId, pdtEditingChecklistId, detachChecklist, updateChecklistPdt, toggleChecklistItem, setChecklistItemNote, uploadChecklistItemVoiceNote, setChecklistItemVoiceNote, templates, showAdHocChecklist, attachTemplateId, setAttachTemplateId, attachChecklist, setShowAdHocChecklist, createAdHocChecklist, addPhotos, removePhoto, editingNoteId, setEditingNoteId, updateNote, deleteNote, saveNotePdt, addNote, confirmDelete, setConfirmDelete, deleteOrder }} />;
+  }
+
+  return null;
+}
+
