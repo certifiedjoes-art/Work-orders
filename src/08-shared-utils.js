@@ -27,8 +27,10 @@ function recentKey() { return recentCutoffDate().getTime().toString(36); }
 // WITH EVERY UPDATE: change `id` and rewrite `items` in plain words for the crew.
 // Each person sees it once. `admin: true` lines show only to admin and safety.
 const WHATS_NEW = {
-  id: 'v526',
+  id: 'v528',
   items: [
+    { text: 'Maps (office): new Land button on the highway map shows the land grid. Tap a quarter to add or edit the landowner\'s name, phone and notes.', admin: true },
+    { text: 'Oil changes now has three tabs: Machines, Vehicles and Generators. Trucks and pickups are tracked by hours and by date, and every unit now saves the date of its last oil change. Closing an oil change work order saves the date and hours for you.' },
     { text: 'Maps: send a pin or line to one person. Open it and tap "Send this pin to an employee". They get a notification, and it shows only on their map for 7 days.' },
     { text: 'Maps: on the big highway map, your blue dot now turns into an arrow while you are moving.' },
     { text: 'Driver log: fixed the graph so it matches the time you clock out.' },

@@ -186,6 +186,17 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
   const [topPileCount, setTopPileCount] = useState(shift.topPileCount || '');
   const [fuelLog, setFuelLog] = useState(shift.fuelLog || {});
   const [notes, setNotes] = useState(shift.notes || '');
+  // Wrong machine? Swap this stretch's unit, or add another unit worked later in the shift.
+  // An added unit becomes its own linked stretch, the same as a quick machine switch, so every report counts it.
+  const [machine, setMachine] = useState(shift.machine || '');
+  const [adds, setAdds] = useState([]);
+  const PROD_UNIT_TYPES = ['buncher', 'processor', 'skidder', 'loader', 'crawler', 'grader', 'excavator', 'winch', 'fuel'];
+  const unitChoices = (extra) => {
+    const list = (units || []).filter((u) => u && PROD_UNIT_TYPES.includes((unitTypes || {})[slugForUnit(u)]));
+    if (extra && !list.includes(extra)) list.unshift(extra);
+    return list;
+  };
+  const setAdd = (i, patch) => setAdds((prev) => prev.map((a, k) => (k === i ? { ...a, ...patch } : a)));
   // Extra/billable tasks — this edit card is admin's only way to see or
   // fix these once a shift is closed out, since the operator's own
   // ExtraTasksEditor only ever shows up on their CURRENTLY open shift.
@@ -201,7 +212,7 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
   const hmOf = (iso) => { if (!iso) return ''; const x = new Date(iso); return String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0'); };
   const [downtimes, setDowntimes] = useState((shift.downtimeLog || []).map((d) => ({ id: d.id || uid(), orig: d, from: hmOf(d.start), to: d.end ? hmOf(d.end) : '', reason: d.reason || '', fixed: d.fixed, whatFixed: d.whatFixed || '', fixedBy: d.fixedBy || [] })));
   const setDown = (i, patch) => setDowntimes((prev) => prev.map((d, k) => (k === i ? { ...d, ...patch } : d)));
-  const activeType = machineType(shift.machine, unitTypes);
+  const activeType = machineType(machine, unitTypes);
   // Clock in/out — same time-only-input approach as the mechanic
   // timesheet edit card (see TimesheetEntryCard): each keeps its own
   // original calendar day locked in place behind the scenes, so fixing
@@ -289,8 +300,47 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
                 breakPatch.lunchStart = from; breakPatch.lunchEnd = to;
               }
             }
+            // Other machines worked later in the same shift: each becomes its own linked stretch.
+            let endFinal = r.out;
+            let addPatch = {};
+            let newStretches = [];
+            if (adds.length) {
+              if (!r.out) { setSaveError('Put in the clock out time first, then add the other machine.'); return; }
+              const parsed = [];
+              for (let i = 0; i < adds.length; i++) {
+                const a = adds[i];
+                if (!a.machine) { setSaveError('Other machine ' + (i + 1) + ': pick the unit.'); return; }
+                if (!a.from) { setSaveError('Other machine ' + (i + 1) + ': put in the time you started on it.'); return; }
+                let f = combineDateTime(clockInDate, a.from);
+                if (new Date(f) < new Date(startIso)) f = new Date(new Date(f).getTime() + 24 * 3600 * 1000).toISOString();
+                let t = a.to ? combineDateTime(clockInDate, a.to) : '';
+                if (t) { while (new Date(t) <= new Date(f)) t = new Date(new Date(t).getTime() + 24 * 3600 * 1000).toISOString(); }
+                parsed.push({ a, f, t });
+              }
+              parsed.sort((x, y) => new Date(x.f) - new Date(y.f));
+              for (let i = 0; i < parsed.length; i++) {
+                if (new Date(parsed[i].f) <= new Date(startIso) || new Date(parsed[i].f) >= new Date(r.out)) { setSaveError('The time on the other machine has to be between clock in and clock out.'); return; }
+                if (i > 0 && new Date(parsed[i].f) <= new Date(parsed[i - 1].f)) { setSaveError('Two of the other machines start at the same time.'); return; }
+              }
+              const brkEnd = breakPatch.lunchEnd !== undefined ? breakPatch.lunchEnd : (shift.lunchEnd || '');
+              if (brkEnd && new Date(brkEnd) > new Date(parsed[0].f)) { setSaveError('The break has to end before you switch to the other machine. Fix the break time or the switch time.'); return; }
+              endFinal = parsed[0].f;
+              const groupId = shift.groupId || shift.id;
+              addPatch = { groupId, switchedTo: parsed[0].a.machine };
+              newStretches = parsed.map((x, i) => {
+                const nextF = i + 1 < parsed.length ? parsed[i + 1].f : null;
+                const en = x.t || nextF || r.out;
+                const rec = { ...shift, id: uid(), machine: x.a.machine, block: x.a.block || '', start: x.f, end: en,
+                  startHours: x.a.startHours || '', endHours: x.a.endHours || '', spruce: x.a.spruce || '', aspen: x.a.aspen || '', trees: x.a.trees || '',
+                  loadCount: x.a.loadCount || '', topPileCount: x.a.topPileCount || '', fuelLog: {}, extraTasks: [], notes: '', downtimeLog: [],
+                  lunchStart: '', lunchEnd: '', groupId, switchedFrom: i === 0 ? (machine || shift.machine || '') : parsed[i - 1].a.machine,
+                  switchedTo: i + 1 < parsed.length ? parsed[i + 1].a.machine : '' };
+                ['bankedIn', 'bankedOut', 'switchedFromBlock', 'switchedToBlock', 'startHoursAuto', 'endHoursAuto'].forEach((k) => { delete rec[k]; });
+                return rec;
+              });
+            }
             setSaveError('');
-            onSave({ ...breakPatch, start: startIso, end: r.out, downtimeLog, block, startHours, endHours, spruce, aspen, trees, loadCount, topPileCount, fuelLog, notes, extraTasks });
+            onSave({ ...breakPatch, ...addPatch, machine, start: startIso, end: endFinal, downtimeLog, block, startHours, endHours, spruce, aspen, trees, loadCount, topPileCount, fuelLog, notes, extraTasks, ...(newStretches.length ? { _addStretches: newStretches } : {}) });
           };
   return (
     <div className="rounded-lg p-4" style={{ background: COLORS.surface, border: `2px solid ${COLORS.accent}` }}>
@@ -318,6 +368,13 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
           next to the time input made it unreadably cramped. Non-admins
           (no date field, just a time) keep the original side-by-side
           layout since there's nothing to squeeze there. */}
+      <label className="block mb-3">
+        <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Machine (wrong one? change it here)</span>
+        <select value={machine} onChange={(e) => setMachine(e.target.value)} className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}>
+          {unitChoices(machine).map((u) => (<option key={u} value={u}>{u}</option>))}
+        </select>
+        {machine !== (shift.machine || '') && <span className="text-xs block mt-1" style={{ color: '#C1521A' }}>Changing from {shift.machine}. Hours and production below stay on this shift, so check the counts match {machine}.</span>}
+      </label>
       <div className="space-y-3 mb-3">
         <label className="block">
           <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Clock in</span>
@@ -414,6 +471,56 @@ function ProductionShiftEditCard({ shift, unitTypes, units, onCancel, onSave, on
           </div>
         </div>
       )}
+      <div className="mb-3 rounded-lg p-3" style={{ background: COLORS.surfaceRaised, border: `1px solid ${COLORS.line}` }}>
+        <p className="text-xs font-display uppercase tracking-wide mb-1" style={{ color: COLORS.accent }}>Worked another machine?</p>
+        <p className="text-xs mb-3" style={{ color: COLORS.inkDim }}>Add it here with the time you started on it. Those hours come off {machine || 'this machine'}, so your total hours stay the same.</p>
+        {adds.map((a, i) => {
+          const aType = machineType(a.machine, unitTypes);
+          const num = (key, label) => (
+            <label className="block" key={key}>
+              <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>{label}</span>
+              <TextInput type="number" value={a[key]} onChange={(e) => setAdd(i, { [key]: e.target.value })} />
+            </label>
+          );
+          return (
+            <div key={a.id} className="rounded-lg p-3 mb-3" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+              <label className="block mb-2">
+                <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Machine</span>
+                <select value={a.machine} onChange={(e) => setAdd(i, { machine: e.target.value })} className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}>
+                  <option value="">Pick a unit…</option>
+                  {unitChoices('').filter((u) => u !== machine).map((u) => (<option key={u} value={u}>{u}</option>))}
+                </select>
+              </label>
+              <div className="grid grid-cols-2 gap-2 mb-2">
+                <label className="block">
+                  <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Started on it at</span>
+                  <input type="time" value={a.from} onChange={(e) => setAdd(i, { from: e.target.value })} className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+                </label>
+                <label className="block">
+                  <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Off it at (blank = clock out)</span>
+                  <input type="time" value={a.to} onChange={(e) => setAdd(i, { to: e.target.value })} className="w-full rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />
+                </label>
+              </div>
+              {a.machine && aType !== 'fuel' && aType !== 'winch' && (
+                <label className="block mb-2">
+                  <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Block</span>
+                  <TextInput value={a.block} onChange={(e) => setAdd(i, { block: e.target.value })} />
+                </label>
+              )}
+              {a.machine && aType !== 'crawler' && aType !== 'grader' && aType !== 'winch' && aType !== 'fuel' && (
+                <div className="grid grid-cols-2 gap-2 mb-2">{num('startHours', 'Machine hours start')}{num('endHours', 'Machine hours stop')}</div>
+              )}
+              {aType === 'buncher' && <div className="mb-2">{num('trees', 'Tree count')}</div>}
+              {(aType === 'skidder' || aType === 'processor') && <div className="grid grid-cols-2 gap-2 mb-2">{num('spruce', 'Spruce')}{num('aspen', 'Aspen')}</div>}
+              {aType === 'loader' && <div className="grid grid-cols-2 gap-2 mb-2">{num('loadCount', 'Loads')}{num('topPileCount', 'Top piles')}</div>}
+              <button type="button" onClick={() => setAdds((prev) => prev.filter((_, k) => k !== i))} className="text-xs underline" style={{ color: '#E07A5F' }}>Remove this machine</button>
+            </div>
+          );
+        })}
+        <button type="button" onClick={() => setAdds((prev) => [...prev, { id: uid(), machine: '', from: '', to: '', block: shift.block || '', startHours: '', endHours: '', trees: '', spruce: '', aspen: '', loadCount: '', topPileCount: '' }])} className="text-sm underline" style={{ color: COLORS.accent }}>
+          + {adds.length ? 'Add another machine' : 'Add a machine'}
+        </button>
+      </div>
       <label className="block mb-3">
         <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Notes</span>
         <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} className="w-full rounded-lg px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2" style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }} />

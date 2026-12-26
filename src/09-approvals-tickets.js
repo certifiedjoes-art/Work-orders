@@ -114,6 +114,47 @@ function ticketLabel(name, date) {
 }
 function shiftTicket(s) { return s && s.end ? ticketLabel(s.employee, localDateFromIso(s.end)) : ''; }
 function entryTicket(e) { return e ? ticketLabel(e.mechanic, e.date) : ''; }
+
+// Admin: type a ticket number (1022 or HC-01022) and jump the timesheet list to that person and day.
+function findTicketDay(query, names) {
+  const digits = String(query || '').replace(/\D/g, '');
+  if (!digits) return null;
+  const num = parseInt(digits, 10);
+  const hits = Object.keys(TICKETS).filter((k) => parseInt(TICKETS[k], 10) === num);
+  if (!hits.length) return null;
+  const key = hits[0];
+  const cut = key.lastIndexOf('|');
+  const date = key.slice(cut + 1);
+  const raw = key.slice(0, cut);
+  const name = (names || []).find((n) => ticketKey(n, date) === key) || raw;
+  return { name, date };
+}
+function TicketFinder({ names, onFound }) {
+  const [q, setQ] = useState('');
+  const [msg, setMsg] = useState('');
+  const go = () => {
+    const r = findTicketDay(q, names);
+    if (!r) { setMsg(q.trim() ? 'No timesheet has that ticket number.' : ''); return; }
+    setMsg(`Ticket ${ticketLabel(r.name, r.date)} is ${r.name}, ${r.date}.`);
+    onFound(r);
+  };
+  return (
+    <div className="mb-3">
+      <span className="text-xs block mb-1" style={{ color: COLORS.inkDim }}>Find by ticket number</span>
+      <div className="flex gap-2">
+        <input
+          type="text" inputMode="numeric" value={q} placeholder="HC-01022 or 1022"
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') go(); }}
+          className="flex-1 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2"
+          style={{ background: COLORS.surfaceRaised, color: COLORS.ink, border: `1px solid ${COLORS.line}` }}
+        />
+        <Btn onClick={go} disabled={!q.trim()}>Find</Btn>
+      </div>
+      {msg && <p className="text-xs mt-1" style={{ color: COLORS.inkDim }}>{msg}</p>}
+    </div>
+  );
+}
 // Finished days with no number yet, oldest first.
 function daysNeedingTickets(timesheets, shifts) {
   const days = {};

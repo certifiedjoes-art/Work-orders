@@ -1155,6 +1155,117 @@ const HighwayMap = React.forwardRef(function HighwayMap({ canUseTerrain, knownLo
     });
   }, [terrainOn, apiReady]);
 
+  // Land grid + landowners. Admin only (uses the same flag as Terrain). Alberta quarter sections come from the
+  // Government of Alberta (Open Government Licence); owners are typed in by hand and saved at landowners/{key}.
+  const [landOn, setLandOn] = useState(false);
+  const [landOwners, setLandOwners] = useState({});
+  const [landShapes, setLandShapes] = useState([]);
+  const [landNote, setLandNote] = useState('');
+  const [landEdit, setLandEdit] = useState(null);
+  const landCacheRef = useRef({});
+  const landFetchedRef = useRef(null);
+  const landPolysRef = useRef([]);
+  const landLabelsRef = useRef([]);
+  useEffect(() => {
+    if (!canUseTerrain || !landOn) return;
+    const ref = firebase.database().ref('landowners');
+    const cb = ref.on('value', (snap) => setLandOwners(snap.val() || {}));
+    return () => ref.off('value', cb);
+  }, [canUseTerrain, landOn]);
+  useEffect(() => {
+    if (!canUseTerrain || !landOn || !apiReady || !mapObjRef.current) return;
+    const map = mapObjRef.current;
+    let timer = null;
+    let dead = false;
+    const SERVICE = 'https://geospatial.alberta.ca/titan/rest/services/ags_apps/ags_apps_alberta_township_system/MapServer/2/query';
+    const ringOf = (arr) => (arr || []).filter((c) => c && c.length >= 2).map((c) => ({ lat: c[1], lng: c[0] }));
+    const fetchLand = async () => {
+      const b = map.getBounds();
+      if (!b) return;
+      const ne = b.getNorthEast(), sw = b.getSouthWest();
+      const s0 = sw.lat(), w0 = sw.lng(), n0 = ne.lat(), e0 = ne.lng();
+      if (n0 - s0 > 0.12) { setLandNote('Zoom in to see the land grid'); return; }
+      setLandNote('');
+      const f = landFetchedRef.current;
+      if (f && s0 > f[0] && w0 > f[1] && n0 < f[2] && e0 < f[3]) return;
+      const padLat = (n0 - s0) * 0.75, padLng = (e0 - w0) * 0.75;
+      const params = new URLSearchParams({
+        f: 'geojson', where: '1=1', geometry: [w0 - padLng, s0 - padLat, e0 + padLng, n0 + padLat].join(','),
+        geometryType: 'esriGeometryEnvelope', inSR: '4326', outSR: '4326', spatialRel: 'esriSpatialRelIntersects',
+        outFields: 'TWP,RGE,M,SEC,QS,RA', returnGeometry: 'true', resultRecordCount: '1000',
+      });
+      let data = null;
+      try { const r = await fetch(SERVICE + '?' + params.toString()); data = await r.json(); } catch (e) { data = null; }
+      if (dead) return;
+      if (!data || !Array.isArray(data.features)) { setLandNote("Couldn't load the land grid. Check your signal."); return; }
+      const cache = landCacheRef.current;
+      if (Object.keys(cache).length > 1500) landCacheRef.current = {};
+      let added = false;
+      data.features.forEach((ft) => {
+        const p = ft.properties || {};
+        const g = ft.geometry || {};
+        const qs = String(p.QS || '').trim();
+        const ra = String(p.RA || '').trim();
+        if (!qs || (ra && ra !== '0')) return;
+        const sec = parseInt(p.SEC, 10), twp = parseInt(p.TWP, 10), rge = parseInt(p.RGE, 10), mer = parseInt(p.M, 10);
+        if ([sec, twp, rge, mer].some((n) => isNaN(n))) return;
+        const key = `${qs}-${sec}-${twp}-${rge}-W${mer}`;
+        if (landCacheRef.current[key]) return;
+        let rings = [];
+        if (g.type === 'Polygon') rings = [ringOf(g.coordinates && g.coordinates[0])];
+        else if (g.type === 'MultiPolygon') rings = (g.coordinates || []).map((poly) => ringOf(poly && poly[0]));
+        rings = rings.filter((r) => r.length > 2);
+        if (!rings.length) return;
+        landCacheRef.current[key] = { key, label: `${qs} ${sec}-${twp}-${rge}-W${mer}`, rings };
+        added = true;
+      });
+      landFetchedRef.current = [s0 - padLat * 0.5, w0 - padLng * 0.5, n0 + padLat * 0.5, e0 + padLng * 0.5];
+      if (added) setLandShapes(Object.values(landCacheRef.current));
+      if (!data.features.length) setLandNote('No land grid here');
+    };
+    const queue = () => { clearTimeout(timer); timer = setTimeout(fetchLand, 400); };
+    const l = map.addListener('idle', queue);
+    queue();
+    return () => { dead = true; clearTimeout(timer); google.maps.event.removeListener(l); };
+  }, [canUseTerrain, landOn, apiReady]);
+  useEffect(() => {
+    landPolysRef.current.forEach((pg) => pg.setMap(null));
+    landPolysRef.current = [];
+    landLabelsRef.current.forEach((m) => { m.map = null; });
+    landLabelsRef.current = [];
+    if (!canUseTerrain || !landOn || !apiReady || !mapObjRef.current) return;
+    const open = (shape) => { const o = landOwners[shape.key] || {}; setLandEdit({ key: shape.key, label: shape.label, name: o.name || '', phone: o.phone || '', notes: o.notes || '' }); };
+    landShapes.forEach((shape) => {
+      const owner = landOwners[shape.key];
+      shape.rings.forEach((ring) => {
+        const pg = new google.maps.Polygon({
+          map: mapObjRef.current, paths: ring, strokeColor: '#ffffff', strokeOpacity: 0.75, strokeWeight: 1,
+          fillColor: owner ? '#D6A833' : '#ffffff', fillOpacity: owner ? 0.27 : 0.03, clickable: true,
+        });
+        pg.addListener('click', () => open(shape));
+        landPolysRef.current.push(pg);
+      });
+      if (owner && owner.name) {
+        const ring = shape.rings[0];
+        const lat = ring.reduce((a, c) => a + c.lat, 0) / ring.length;
+        const lng = ring.reduce((a, c) => a + c.lng, 0) / ring.length;
+        const el = document.createElement('div');
+        el.textContent = owner.name;
+        el.style.cssText = 'background:rgba(0,0,0,.65);color:#fff;font-size:11px;font-weight:600;padding:2px 6px;border-radius:6px;white-space:nowrap;max-width:140px;overflow:hidden;text-overflow:ellipsis';
+        const m = new google.maps.marker.AdvancedMarkerElement({ map: mapObjRef.current, position: { lat, lng }, content: el, title: owner.name });
+        m.addListener('click', () => open(shape));
+        landLabelsRef.current.push(m);
+      }
+    });
+  }, [landShapes, landOwners, landOn, apiReady, canUseTerrain]);
+  const saveLandOwner = async () => {
+    if (!landEdit) return;
+    const v = { name: landEdit.name.trim(), phone: landEdit.phone.trim(), notes: landEdit.notes.trim() };
+    const ref = firebase.database().ref('landowners/' + landEdit.key);
+    try { await (v.name || v.phone || v.notes ? ref.set(v) : ref.remove()); setLandEdit(null); }
+    catch (e) { alert("Couldn't save that. Check your signal and try again."); }
+  };
+
   // Refs for the callback props, so the map's click listener (attached
   // once) always reads the latest values instead of closing over stale
   // ones from whichever render first attached it.
@@ -1500,6 +1611,32 @@ const HighwayMap = React.forwardRef(function HighwayMap({ canUseTerrain, knownLo
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>
       <div ref={mapDivRef} style={{ width: '100%', height: '100%' }} />
+      {canUseTerrain && <div style={{ position: 'absolute', left: 112, bottom: 28, zIndex: 5 }}>
+        <button onClick={() => { setLandOn((o) => !o); setLandNote(''); }}
+          style={{ background: landOn ? '#34C759' : COLORS.surface, color: landOn ? '#000' : COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 10, padding: '8px 12px', fontSize: 13, fontWeight: 600 }}>
+          {landOn ? 'Land ✓' : 'Land'}
+        </button>
+      </div>}
+      {canUseTerrain && landOn && landNote && (
+        <div style={{ position: 'absolute', top: 8, left: '50%', transform: 'translateX(-50%)', zIndex: 5, background: 'rgba(0,0,0,.7)', color: '#fff', fontSize: 12, padding: '4px 10px', borderRadius: 8 }}>{landNote}</div>
+      )}
+      {canUseTerrain && landEdit && (
+        <div style={{ position: 'absolute', inset: 0, zIndex: 20, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: COLORS.surface, color: COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 12, padding: 16, width: '100%', maxWidth: 360 }}>
+            <p className="font-display font-bold" style={{ fontSize: 16 }}>Landowner</p>
+            <p style={{ fontSize: 14, fontWeight: 700, marginTop: 4 }}>{landEdit.label}</p>
+            <p style={{ fontSize: 11, color: COLORS.inkDim, marginBottom: 8 }}>Quarter section grid from the Government of Alberta. Owners are typed in by hand and only admins see them.</p>
+            {[['name', 'Name'], ['phone', 'Phone'], ['notes', 'Notes (gates, permission, who to call)']].map(([k, label]) => (
+              <input key={k} value={landEdit[k]} placeholder={label} onChange={(e) => setLandEdit((d) => ({ ...d, [k]: e.target.value }))}
+                style={{ width: '100%', marginBottom: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + COLORS.line, background: COLORS.bg, color: COLORS.ink, fontSize: 14 }} />
+            ))}
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button onClick={() => setLandEdit(null)} style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid ' + COLORS.line, color: COLORS.ink }}>Cancel</button>
+              <button onClick={saveLandOwner} style={{ padding: '8px 14px', borderRadius: 8, background: COLORS.accent, color: '#1B1F19', fontWeight: 700 }}>Save</button>
+            </div>
+          </div>
+        </div>
+      )}
       {canUseTerrain && <div style={{ position: 'absolute', left: 8, bottom: 28, zIndex: 5 }}>
         <button onClick={() => setTerrainOpen((o) => !o)}
           style={{ background: anyTerrain ? COLORS.accent : COLORS.surface, color: anyTerrain ? '#1B1F19' : COLORS.ink, border: '1px solid ' + COLORS.line, borderRadius: 10, padding: '8px 12px', fontSize: 13, fontWeight: 600 }}>
@@ -1762,13 +1899,38 @@ function FolderIcon({ size = 72 }) {
     </svg>
   );
 }
-// A mill map's name starts with its 4-digit block number: show it big, bold and in its own colour
-// (the same block number always gets the same colour) so it stands out when flicking through maps.
-const BLOCK_COLOURS = ['#FF3B30', '#FF9500', '#34C759', '#00C7BE', '#0A84FF', '#5E5CE6', '#BF5AF2', '#FF2D55', '#8BC800', '#E91E8C'];
+// A mill map's name starts with its 4-digit block number: show it big, bold and in its own colour.
+// 20 bold colours that are easy to tell apart (the most different ones are handed out first). Every block on
+// the list has its own colour, kept on this device; when a block leaves the list its colour is handed back.
+const BLOCK_COLOURS = ['#FF3B30', '#0A84FF', '#FFC400', '#2EB82E', '#FF8A00', '#B040F0', '#00D0E8', '#FF5FA8', '#A0693C', '#B4E600',
+  '#4B4BE0', '#9E1B32', '#5FE0A0', '#E01FD0', '#6C8EAD', '#FFB38A', '#0B7A4B', '#8A8A00', '#9AA0A6', '#00A3A3'];
+let BLOCK_COLOUR_INDEX = (() => { try { return JSON.parse(localStorage.getItem('blockColourIndex') || '{}') || {}; } catch (e) { return {}; } })();
+function blockHeadOf(name) { const m = /^(\d{4})/.exec(name || ''); return m ? m[1] : null; }
+function refreshBlockColours(names) {
+  const heads = [...new Set((names || []).map(blockHeadOf).filter(Boolean))].sort();
+  const next = {};
+  heads.forEach((h) => { if (BLOCK_COLOUR_INDEX[h] != null) next[h] = BLOCK_COLOUR_INDEX[h]; });
+  const used = new Set(Object.values(next));
+  heads.forEach((h) => {
+    if (next[h] != null) return;
+    let i = 0;
+    while (used.has(i)) i++;                       // lowest colour nobody is using
+    if (i >= BLOCK_COLOURS.length) {                // more blocks than colours: reuse the least-used colour
+      const counts = {}; Object.values(next).forEach((v) => { counts[v] = (counts[v] || 0) + 1; });
+      i = BLOCK_COLOURS.map((_, k) => k).sort((x, y) => (counts[x] || 0) - (counts[y] || 0))[0];
+    }
+    next[h] = i; used.add(i);
+  });
+  if (JSON.stringify(next) !== JSON.stringify(BLOCK_COLOUR_INDEX)) {
+    BLOCK_COLOUR_INDEX = next;
+    try { localStorage.setItem('blockColourIndex', JSON.stringify(next)); } catch (e) { /* colours still work this visit */ }
+  }
+}
 function MapTitle({ name, plain }) {
   const m = /^(\d{4})(.*)$/s.exec(name || '');
   if (!m) return <>{name}</>;
-  const colour = BLOCK_COLOURS[((parseInt(m[1], 10) * 37) % 101) % BLOCK_COLOURS.length];
+  const idx = BLOCK_COLOUR_INDEX[m[1]];
+  const colour = BLOCK_COLOURS[(idx == null ? parseInt(m[1], 10) % BLOCK_COLOURS.length : idx) % BLOCK_COLOURS.length];
   return <><span style={{ fontSize: '1.3em', fontWeight: 800, color: plain ? 'inherit' : colour, marginRight: 2 }}>{m[1]}</span>{m[2]}</>;
 }
 

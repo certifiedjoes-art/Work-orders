@@ -426,6 +426,8 @@ function trailersForLog(log, driverLogs, preTrips, unitPlates) {
 }
 // Unit types that can use the time-based oil reminder (never trailers — they have no engine).
 const TIMED_OIL_TYPES = ['genset', 'lightTower'];
+// Trucks and pickups are tracked by Samsara hours AND by date, so they always get the date reminder too.
+const DATE_AND_HOURS_OIL_TYPES = ['truck', 'pickup'];
 const DEFAULT_OIL_REMINDER_DAYS = 14;
 const OIL_REMINDER_SOON_DAYS = 2;
 // Whole days between two YYYY-MM-DD strings (b minus a), done in UTC so DST never shifts it.

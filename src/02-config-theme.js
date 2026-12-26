@@ -58,3 +58,9 @@ const FOLDERED_SAFETY_CATEGORIES = SAFETY_CATEGORIES.filter((c) => c !== 'Woodla
 // the rest and reflect what it actually is.
 const safetyCategoryIcon = (category) => (category === 'Woodlands Training' ? '🌲' : '📄');
 
+// Production machine types. Top-level (not inside App) because the shift edit card's
+// fuelled-machine list needs it as well; it could never load while this lived in App.
+const MACHINE_TYPE_LABELS = {
+  buncher: 'Buncher', processor: 'Processor', skidder: 'Skidder', loader: 'Log Loader',
+  crawler: 'Crawler', grader: 'Grader', winch: 'Winch Truck', fuel: 'Fuel Truck', excavator: 'Excavator',
+};

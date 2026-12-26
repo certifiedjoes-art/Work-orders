@@ -1,21 +1,29 @@
 // Extracted from App — renders the oilChanges screen.
 // App still owns every piece of state; values arrive through the ctx prop.
 function OilChangesScreen({ ctx }) {
-  const { productionSettings, units, samsaraDiagnostics, unitTypes, oilChangeDates, timedOilInfo, orders, oilChangeBaselines, showOilNoData, isOnline, pendingWriteCount, setScreen, landingScreenFor, currentMechanic, oilExpandedUnit, setOilExpandedUnit, createOilChangeOrder, oilManualHours, oilReminders, setManualOilChange, setOilChangeBaseline, setShowOilNoData } = ctx;
+  const { oilTab, setOilTab, productionSettings, units, samsaraDiagnostics, unitTypes, oilChangeDates, timedOilInfo, orders, oilChangeBaselines, showOilNoData, isOnline, pendingWriteCount, setScreen, landingScreenFor, currentMechanic, oilExpandedUnit, setOilExpandedUnit, createOilChangeOrder, oilManualHours, oilReminders, setManualOilChange, setOilChangeBaseline, setShowOilNoData } = ctx;
 const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE_INTERVAL_HOURS;
     const SOON = Math.max(10, Math.round(interval * 0.1)); // "due soon" = within 10% of the interval (min 10 hrs)
     const num = (v) => { const n = parseFloat(v); return isNaN(n) ? null : n; };
     const fmtH = (n) => (n == null ? '—' : (Math.round(n * 10) / 10).toLocaleString('en-CA', { minimumFractionDigits: 0, maximumFractionDigits: 1 }));
-    const rows = (units || []).filter(Boolean).map((u) => {
+    const oilGroup = (u) => {
+      const t = unitTypes[slugForUnit(u)];
+      if (t === 'trailer') return null;
+      if (t === 'truck' || t === 'pickup') return 'vehicles';
+      if (t === 'genset' || t === 'lightTower') return 'generators';
+      return 'machines';
+    };
+    const allRows = (units || []).filter((u) => u && oilGroup(u)).map((u) => {
       const slug = slugForUnit(u);
       const diag = samsaraDiagnostics[slug];
+      const group = oilGroup(u);
       // A genset has no Samsara unit, so it can't have hours — only the date of its last oil change.
       if (unitTypes[slug] === 'genset' || (unitTypes[slug] === 'lightTower' && !(diag && diag.hours != null))) {
         const d = oilChangeDates[slug] || '';
         const days = d ? Math.max(0, wholeDaysBetween(d, localDateStr())) : null;
         const timed = timedOilInfo(u);
         const status = timed ? (timed.overdue ? 'overdue' : timed.soon ? 'soon' : 'ok') : 'manual';
-        return { unit: u, slug, manual: true, date: d, days, timed, cur: null, base: null, since: null, left: null, status, hasOpenOrder: orders.some((o) => o.unit === u && o.oilChangeDue && o.status !== 'Done'), updatedAt: null };
+        return { unit: u, slug, group, manual: true, date: d, days, timed, cur: null, base: null, since: null, left: null, status, hasOpenOrder: orders.some((o) => o.unit === u && o.oilChangeDue && o.status !== 'Done'), updatedAt: diag && diag.updatedAt };
       }
       const cur = num(diag && diag.hours);
       const base = num(oilChangeBaselines[slug]);
@@ -24,9 +32,18 @@ const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE
       let status = 'nodata';
       if (cur != null && base != null) status = left <= 0 ? 'overdue' : left <= SOON ? 'soon' : 'ok';
       else if (cur != null && base == null) status = 'nobase';
+      // Trucks and pickups: the date reminder counts too; whichever is worse wins.
+      const timed = timedOilInfo(u);
+      const date = oilChangeDates[slug] || '';
+      if (timed) {
+        const ts = timed.overdue ? 'overdue' : timed.soon ? 'soon' : 'ok';
+        const rank = { overdue: 0, soon: 1, ok: 2, nobase: 3, nodata: 4 };
+        if (rank[ts] < rank[status]) status = ts;
+      } else if (date && (status === 'nodata' || status === 'nobase')) status = status === 'nodata' ? 'manual' : status;
       const hasOpenOrder = orders.some((o) => o.unit === u && o.oilChangeDue && o.status !== 'Done');
-      return { unit: u, slug, cur, base, since, left, status, hasOpenOrder, updatedAt: diag && diag.updatedAt };
+      return { unit: u, slug, group, cur, base, since, left, status, hasOpenOrder, timed, date, updatedAt: diag && diag.updatedAt };
     });
+    const rows = allRows.filter((r) => r.group === oilTab);
     const order = { overdue: 0, soon: 1, ok: 2, manual: 3, nobase: 3, nodata: 4 };
     rows.sort((a, b) => order[a.status] - order[b.status] || (a.left ?? 0) - (b.left ?? 0) || String(a.unit).localeCompare(String(b.unit), undefined, { numeric: true }));
     const statusStyle = {
@@ -50,6 +67,20 @@ const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE
           <h1 className="font-display text-3xl font-bold mb-1">🛢️ Oil Changes</h1>
           <p className="text-xs mb-4" style={{ color: COLORS.inkDim }}>Change interval: {interval} hrs. Current hours come from Samsara; "last change" is the hours recorded at the unit's last oil change.</p>
 
+          <div className="flex gap-2 mb-4">
+            {[['machines', 'Machines'], ['vehicles', 'Vehicles'], ['generators', 'Generators & light towers']].map(([k, label]) => {
+              const n = allRows.filter((r) => r.group === k && (r.status === 'overdue' || r.status === 'soon')).length;
+              return (
+                <button key={k} onClick={() => { setOilTab(k); setOilExpandedUnit(null); }} className="flex-1 rounded-lg px-2 py-2 text-xs font-semibold"
+                  style={{ background: oilTab === k ? COLORS.accent : COLORS.surface, color: oilTab === k ? '#000' : COLORS.ink, border: `1px solid ${COLORS.line}` }}>
+                  {label}{n > 0 ? ` (${n})` : ''}
+                </button>
+              );
+            })}
+          </div>
+          {oilTab !== 'machines' && rows.length === 0 && (
+            <p className="text-sm mb-4" style={{ color: COLORS.inkDim }}>Nothing here yet. Add the unit in Unit Numbers and set its type ({oilTab === 'vehicles' ? 'Service Truck or Pickup' : 'Genset or Light Tower'}) and it shows up.</p>
+          )}
           <div className="grid grid-cols-3 gap-2 mb-5" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)' }}>
             {[['overdue', 'Overdue'], ['soon', 'Due soon'], ['ok', 'OK']].map(([k, label]) => (
               <div key={k} className="rounded-lg p-3 text-center" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
@@ -73,10 +104,13 @@ const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE
                       <span className="font-display font-bold block">{r.unit}</span>
                       <span className="text-xs font-semibold" style={{ color: st.color }}>{st.label}</span>
                     </span>
-                    <span className="text-right font-mono text-sm">{r.manual ? (r.date || '—') : fmtH(r.base)}</span>
+                    <span className="text-right font-mono text-sm">{r.manual || (r.base == null && r.date) ? (r.date || '—') : fmtH(r.base)}</span>
                     <span className="text-right font-mono text-sm">{r.manual ? '—' : fmtH(r.cur)}</span>
                     <span className="text-right font-mono text-sm font-bold" style={{ color: st.color }}>
-                      {r.manual ? (r.timed ? (r.timed.daysLeft <= 0 ? `${-r.timed.daysLeft} d over` : `${r.timed.daysLeft} d`) : (r.days == null ? 'set date' : `${r.days} d ago`)) : r.left == null ? '—' : r.left <= 0 ? `${fmtH(-r.left)} over` : `${fmtH(r.left)} h`}
+                      {r.manual ? (r.timed ? (r.timed.daysLeft <= 0 ? `${-r.timed.daysLeft} d over` : `${r.timed.daysLeft} d`) : (r.days == null ? 'set date' : `${r.days} d ago`)) : [
+                        r.left == null ? null : r.left <= 0 ? `${fmtH(-r.left)} h over` : `${fmtH(r.left)} h`,
+                        r.timed ? (r.timed.daysLeft <= 0 ? `${-r.timed.daysLeft} d over` : `${r.timed.daysLeft} d`) : null,
+                      ].filter(Boolean).join(' · ') || '—'}
                     </span>
                   </button>
                   {!open && r.status === 'soon' && (
@@ -113,9 +147,23 @@ const interval = productionSettings.oilChangeIntervalHours || DEFAULT_OIL_CHANGE
                       </p>
                       <OilBaselineEditor currentBaseline={r.base} currentHours={r.cur} onSave={(hours) => setOilChangeBaseline(r.unit, hours)} />
                       {r.cur != null && (
-                        <Btn variant="ghost" className="mt-2" onClick={() => { if (window.confirm(`Record that ${r.unit} just had its oil changed at ${fmtH(r.cur)} hrs?`)) setOilChangeBaseline(r.unit, r.cur); }}>
+                        <Btn variant="ghost" className="mt-2" onClick={() => { if (window.confirm(`Record that ${r.unit} just had its oil changed at ${fmtH(r.cur)} hrs?`)) { setOilChangeBaseline(r.unit, r.cur); setManualOilChange(r.unit, { date: localDateStr(), hours: String(r.cur), remindOn: !!(oilReminders[r.slug] && oilReminders[r.slug].on), days: oilReminders[r.slug] && oilReminders[r.slug].days }); } }}>
                           Oil changed just now — use {fmtH(r.cur)} hrs
                         </Btn>
+                      )}
+                      {r.group !== 'generators' && (
+                        <div className="mt-4">
+                          <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>
+                            Also tracked by date.{r.date ? ` Last oil change ${r.date}.` : ''}{r.timed ? ` Reminder is on: due ${r.timed.days} days after each change.` : ' Date reminder is off.'}
+                          </p>
+                          <ManualOilEditor
+                            key={`${r.slug}-${r.date}-${oilReminders[r.slug] ? oilReminders[r.slug].days : 'off'}`}
+                            currentDate={r.date}
+                            currentHours={oilManualHours[r.slug]}
+                            reminder={oilReminders[r.slug]}
+                            onSave={(v) => setManualOilChange(r.unit, v)}
+                          />
+                        </div>
                       )}
                       </>)}
                     </div>

@@ -425,6 +425,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   const [areaUnit, setAreaUnit] = useState(() => cacheGet('areaUnit', 'ha')); // this device only
   const [pencilMode, setPencilMode] = useState(false); // freehand drag-to-draw mode
   const [oilExpandedUnit, setOilExpandedUnit] = useState(null);
+  const [oilTab, setOilTab] = useState('machines');
   const [showOilNoData, setShowOilNoData] = useState(false);
   const [pencilStrokes, setPencilStrokes] = useState([]); // pencil: every stroke drawn so far (lifting your finger no longer ends the drawing)
   useEffect(() => { if (!pencilMode) setPencilStrokes((st) => (st.length ? [] : st)); }, [pencilMode]); // leaving pencil mode always discards unsaved strokes
@@ -2682,10 +2683,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // Production types — a unit tagged with one of these gets the full
   // production Shift screen (tree counts, spruce/aspen, etc.) and counts as
   // 'production' for job type.
-  const MACHINE_TYPE_LABELS = {
-    buncher: 'Buncher', processor: 'Processor', skidder: 'Skidder', loader: 'Log Loader',
-    crawler: 'Crawler', grader: 'Grader', winch: 'Winch Truck', fuel: 'Fuel Truck', excavator: 'Excavator',
-  };
+  // (MACHINE_TYPE_LABELS lives in 02-config-theme.js so cards outside App can use it too.)
   // Support equipment — tagging a unit with one of these is purely for
   // organizing the unit list. Anyone assigned to one of these still gets the
   // plain mechanic clock in/out, same as having no unit at all.
@@ -2729,9 +2727,10 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // unit is an eligible type, has no Samsara hours, has the reminder switched on and a last-change date.
   const timedOilInfo = (unit) => {
     const slug = slugForUnit(unit);
-    if (!TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
+    const both = !TIMED_OIL_TYPES.includes(unitTypes[slug]) && unitTypes[slug] !== 'trailer'; // every unit with Samsara hours is also tracked by date
+    if (!both && !TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
     const diag = samsaraDiagnostics[slug];
-    if (diag && diag.hours != null) return null;
+    if (!both && diag && diag.hours != null) return null;
     const cfg = oilReminders[slug];
     const date = oilChangeDates[slug];
     if (!cfg || !cfg.on || !date) return null;
@@ -2744,7 +2743,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     .map((unit) => {
       const slug = slugForUnit(unit);
       const timed = timedOilInfo(unit);
-      if (timed) return timed.overdue ? { name: unit, over: -timed.daysLeft, days: true } : null;
+      if (timed && timed.overdue) return { name: unit, over: -timed.daysLeft, days: true };
+      if (timed && TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
       const diag = samsaraDiagnostics[slug];
       const baseline = oilChangeBaselines[slug];
       if (!diag || diag.hours == null || baseline == null) return null;
@@ -5700,6 +5700,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   RECEIPT_ADMIN = admins.includes(currentMechanic) ? { list: receipts, who: currentMechanic } : { list: [], who: '' };
   MECHANIC_CREW = (mechanics || []).filter((m) => m && jobTypeFor(m) === 'mechanic').sort((a, b) => a.localeCompare(b));
   const updateProductionShift = async (id, patch) => {
+    let addedStretches = [];
+    if (patch && patch._addStretches) { const { _addStretches, ...rest } = patch; addedStretches = _addStretches; patch = rest; }
     if (patch && !isAdmin && (patch.start !== undefined || patch.end !== undefined)) {
       const prev0 = productionShifts.find((x) => x.id === id);
       if (prev0 && shiftIsCapped(prev0.machine)) {
@@ -5760,6 +5762,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       patch = { ...patch, downtimeLog: nextLog };
     }
     await patchOneProductionShift(id, patch);
+    for (const st of addedStretches) await saveOneProductionShift(st);
     setEditingShiftId(null);
   };
   const deleteProductionShift = async (id) => {
@@ -6944,12 +6947,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     if (patch.status === 'Done' && order.status !== 'Done' && order.oilChangeDue) {
       const slug = slugForUnit(order.unit);
       const currentHours = samsaraDiagnostics[slug] && samsaraDiagnostics[slug].hours;
-      if (currentHours != null && !isNaN(parseFloat(currentHours))) {
-        await setOilChangeBaseline(order.unit, currentHours);
-      } else if (TIMED_OIL_TYPES.includes(unitTypes[slug])) {
-        // No Samsara hours (genset / light tower): closing the work order counts as the oil change
-        // today, which also restarts the countdown if the time-based reminder is on.
+      const hasHours = currentHours != null && !isNaN(parseFloat(currentHours));
+      if (hasHours) await setOilChangeBaseline(order.unit, currentHours);
+      // Every completed oil change records its date (and the hours, when Samsara has them),
+      // which also restarts the countdown if the date reminder is on.
+      if (unitTypes[slug] !== 'trailer') {
         await saveOilChangeDate(slug, localDateStr()).catch(() => {});
+        if (hasHours) await saveOilManualHours(slug, parseFloat(currentHours)).catch(() => {});
       }
     }
   };
@@ -7523,7 +7527,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   }
 
     if (screen === 'oilChanges') {
-    return <OilChangesScreen ctx={{ productionSettings, units, samsaraDiagnostics, unitTypes, oilChangeDates, timedOilInfo, orders, oilChangeBaselines, showOilNoData, isOnline, pendingWriteCount, setScreen, landingScreenFor, currentMechanic, oilExpandedUnit, setOilExpandedUnit, createOilChangeOrder, oilManualHours, oilReminders, setManualOilChange, setOilChangeBaseline, setShowOilNoData }} />;
+    return <OilChangesScreen ctx={{ oilTab, setOilTab, productionSettings, units, samsaraDiagnostics, unitTypes, oilChangeDates, timedOilInfo, orders, oilChangeBaselines, showOilNoData, isOnline, pendingWriteCount, setScreen, landingScreenFor, currentMechanic, oilExpandedUnit, setOilExpandedUnit, createOilChangeOrder, oilManualHours, oilReminders, setManualOilChange, setOilChangeBaseline, setShowOilNoData }} />;
   }
 
     if (screen === 'checklists') {

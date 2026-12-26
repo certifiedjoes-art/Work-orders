@@ -203,6 +203,10 @@ if (!isAdmin && !isSafety) {
 
           {/* Filters */}
           <div className="rounded-lg p-5 mb-6" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}` }}>
+            <TicketFinder
+              names={Array.from(new Set([...mechanics, ...timesheets.map((x) => x.mechanic), ...productionShifts.map((x) => x.employee)])).filter(Boolean)}
+              onFound={(r) => { setTsFilterMechanic(r.name); setTsFilterStart(r.date); setTsFilterEnd(r.date); }}
+            />
             <select
               value={tsFilterMechanic}
               onChange={(e) => setTsFilterMechanic(e.target.value)}
