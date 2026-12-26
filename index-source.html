@@ -20272,7 +20272,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
   // unit is an eligible type, has no Samsara hours, has the reminder switched on and a last-change date.
   const timedOilInfo = (unit) => {
     const slug = slugForUnit(unit);
-    const both = DATE_AND_HOURS_OIL_TYPES.includes(unitTypes[slug]);
+    const both = !TIMED_OIL_TYPES.includes(unitTypes[slug]) && unitTypes[slug] !== 'trailer'; // every unit with Samsara hours is also tracked by date
     if (!both && !TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
     const diag = samsaraDiagnostics[slug];
     if (!both && diag && diag.hours != null) return null;
@@ -20289,7 +20289,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       const slug = slugForUnit(unit);
       const timed = timedOilInfo(unit);
       if (timed && timed.overdue) return { name: unit, over: -timed.daysLeft, days: true };
-      if (timed && !DATE_AND_HOURS_OIL_TYPES.includes(unitTypes[slug])) return null;
+      if (timed && TIMED_OIL_TYPES.includes(unitTypes[slug])) return null;
       const diag = samsaraDiagnostics[slug];
       const baseline = oilChangeBaselines[slug];
       if (!diag || diag.hours == null || baseline == null) return null;
@@ -24492,12 +24492,13 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
     if (patch.status === 'Done' && order.status !== 'Done' && order.oilChangeDue) {
       const slug = slugForUnit(order.unit);
       const currentHours = samsaraDiagnostics[slug] && samsaraDiagnostics[slug].hours;
-      if (currentHours != null && !isNaN(parseFloat(currentHours))) {
-        await setOilChangeBaseline(order.unit, currentHours);
-      } else if (TIMED_OIL_TYPES.includes(unitTypes[slug])) {
-        // No Samsara hours (genset / light tower): closing the work order counts as the oil change
-        // today, which also restarts the countdown if the time-based reminder is on.
+      const hasHours = currentHours != null && !isNaN(parseFloat(currentHours));
+      if (hasHours) await setOilChangeBaseline(order.unit, currentHours);
+      // Every completed oil change records its date (and the hours, when Samsara has them),
+      // which also restarts the countdown if the date reminder is on.
+      if (unitTypes[slug] !== 'trailer') {
         await saveOilChangeDate(slug, localDateStr()).catch(() => {});
+        if (hasHours) await saveOilManualHours(slug, parseFloat(currentHours)).catch(() => {});
       }
     }
   };
@@ -32325,8 +32326,8 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
       if (cur != null && base != null) status = left <= 0 ? 'overdue' : left <= SOON ? 'soon' : 'ok';
       else if (cur != null && base == null) status = 'nobase';
       // Trucks and pickups: the date reminder counts too; whichever is worse wins.
-      const timed = group === 'vehicles' ? timedOilInfo(u) : null;
-      const date = group === 'vehicles' ? (oilChangeDates[slug] || '') : '';
+      const timed = timedOilInfo(u);
+      const date = oilChangeDates[slug] || '';
       if (timed) {
         const ts = timed.overdue ? 'overdue' : timed.soon ? 'soon' : 'ok';
         const rank = { overdue: 0, soon: 1, ok: 2, nobase: 3, nodata: 4 };
@@ -32396,7 +32397,7 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                       <span className="font-display font-bold block">{r.unit}</span>
                       <span className="text-xs font-semibold" style={{ color: st.color }}>{st.label}</span>
                     </span>
-                    <span className="text-right font-mono text-sm">{r.manual || (r.group === 'vehicles' && r.base == null && r.date) ? (r.date || '—') : fmtH(r.base)}</span>
+                    <span className="text-right font-mono text-sm">{r.manual || (r.base == null && r.date) ? (r.date || '—') : fmtH(r.base)}</span>
                     <span className="text-right font-mono text-sm">{r.manual ? '—' : fmtH(r.cur)}</span>
                     <span className="text-right font-mono text-sm font-bold" style={{ color: st.color }}>
                       {r.manual ? (r.timed ? (r.timed.daysLeft <= 0 ? `${-r.timed.daysLeft} d over` : `${r.timed.daysLeft} d`) : (r.days == null ? 'set date' : `${r.days} d ago`)) : [
@@ -32439,11 +32440,11 @@ function App({ personalTrackingOn, setPersonalTrackingOn }) {
                       </p>
                       <OilBaselineEditor currentBaseline={r.base} currentHours={r.cur} onSave={(hours) => setOilChangeBaseline(r.unit, hours)} />
                       {r.cur != null && (
-                        <Btn variant="ghost" className="mt-2" onClick={() => { if (window.confirm(`Record that ${r.unit} just had its oil changed at ${fmtH(r.cur)} hrs?`)) { setOilChangeBaseline(r.unit, r.cur); if (r.group === 'vehicles') setManualOilChange(r.unit, { date: localDateStr(), hours: String(r.cur), remindOn: !!(oilReminders[r.slug] && oilReminders[r.slug].on), days: oilReminders[r.slug] && oilReminders[r.slug].days }); } }}>
+                        <Btn variant="ghost" className="mt-2" onClick={() => { if (window.confirm(`Record that ${r.unit} just had its oil changed at ${fmtH(r.cur)} hrs?`)) { setOilChangeBaseline(r.unit, r.cur); setManualOilChange(r.unit, { date: localDateStr(), hours: String(r.cur), remindOn: !!(oilReminders[r.slug] && oilReminders[r.slug].on), days: oilReminders[r.slug] && oilReminders[r.slug].days }); } }}>
                           Oil changed just now — use {fmtH(r.cur)} hrs
                         </Btn>
                       )}
-                      {r.group === 'vehicles' && (
+                      {r.group !== 'generators' && (
                         <div className="mt-4">
                           <p className="text-xs mb-2" style={{ color: COLORS.inkDim }}>
                             Also tracked by date.{r.date ? ` Last oil change ${r.date}.` : ''}{r.timed ? ` Reminder is on: due ${r.timed.days} days after each change.` : ' Date reminder is off.'}
